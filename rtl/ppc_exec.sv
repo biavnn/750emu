@@ -694,7 +694,13 @@ module ppc_exec #(
                             10'd83:  if (pr) priv = 1;                                        // mfmsr
                                      else begin wa_en = 1; wa_val = msr; end
                             10'd146: if (pr) priv = 1;                                        // mtmsr
-                                     else begin msr_we = 1; ctx_sync = 1; end
+                                     else begin
+                                         // Refetch what follows only if the new MSR changes how it
+                                         // would have been fetched: not when just EE or RI change
+                                         // (the kernel's interrupt masking).
+                                         msr_we = 1;
+                                         ctx_sync = (((vs & MSR_MASK) ^ msr) & ~32'h0000_8002) != 32'd0;
+                                     end
                             10'd210, 10'd242: if (pr) priv = 1; else begin                    // mtsr, mtsrin
                                 sr_we = 1; ctx_sync = 1;
                             end

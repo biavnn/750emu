@@ -75,12 +75,19 @@ Pipeline CPI with the caches in front of a memory that answers in one cycle:
 | arith | 1.60 |
 | isa | 1.78 |
 | sort | 1.43 |
-| Linux boot | 2.16 |
+| Linux boot | 2.03 |
 
 (After the timing work described under "Synthesis results": the multiplier
-now takes two extra cycles, FP operations four more, and each later step of a
-multi-step instruction one more. Before it: 1.38, 1.69, 1.42, and 1.92 for a
-Linux 6.8 boot; the 2.16 is a Linux 7.0 boot, so that pair is not comparable.)
+now takes two extra cycles and FP operations four more. Before it: 1.38, 1.69,
+1.42, and 1.92 for a Linux 6.8 boot; the 2.03 is a Linux 7.0 boot, so that pair
+is not comparable.)
+
+`+pipestats` on either simulator prints where the cycles went, each cycle
+charged to one cause. On the Linux boot: 49% retire an instruction, 17% wait
+on instruction cache misses, 12% are the bubble after a branch predicted taken
+in ID, 8% refill after a mispredicted branch (25% of branches mispredict), 4%
+are extra steps of multi-step instructions, 3% load-use stalls, 2% refill after
+a context-synchronising instruction; multiply and divide are under 1%.
 
 These are optimistic: a real memory (DDR3) will make every cache miss far more
 expensive. On the Linux boot about 2.4% of fetches and 2.2% of data reads miss
@@ -312,7 +319,7 @@ The first run was 37,340 LUTs, 18,175 flip-flops and 26.9 MHz. What changed:
 - the integer multiplier and the FPU work from registered operands, and the
   FPU's alignment and rounding stages are split;
 - the register file is read the cycle before a step executes (in ID for a new
-  instruction; in a cycle of its own for later steps of a multi-step one);
+  instruction; during the previous step for later steps of a multi-step one);
 - the effective address leaves `ppc_exec` from a single three-input adder
   (base + displacement + per-step offset) instead of two adders in series,
   and the page-straddle check has its own 12-bit adder. Verilator compares

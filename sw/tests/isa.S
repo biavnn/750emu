@@ -257,6 +257,35 @@ isa_misc:
     add     r5, r5, r27
     SAVE    r5
 
+    # --- stmw straight after its registers are written: while one step
+    # stores a register, the next one's is still on its way through WB ---
+    addi    r4, r1, -64
+    li      r24, 101
+    li      r27, 104
+    li      r25, 102
+    li      r26, 103
+    stmw    r24, 0(r4)
+    lwz     r5, 0(r4)
+    lwz     r6, 4(r4)
+    mulli   r6, r6, 3
+    add     r5, r5, r6
+    lwz     r6, 8(r4)
+    mulli   r6, r6, 5
+    add     r5, r5, r6
+    lwz     r6, 12(r4)
+    mulli   r6, r6, 7
+    add     r5, r5, r6
+    SAVE    r5
+    li      r26, 203
+    li      r25, 202
+    nop
+    stmw    r24, 0(r4)
+    lwz     r5, 4(r4)
+    lwz     r6, 8(r4)
+    mulli   r6, r6, 3
+    add     r5, r5, r6
+    SAVE    r5
+
     # --- CTR branches ---
     li      r3, 10
     mtctr   r3

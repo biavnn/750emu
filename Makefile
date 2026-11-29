@@ -82,7 +82,10 @@ extra_src = $(wildcard sw/tests/$(1).S)
 COMMON_BARE  := sw/common/crt0.S sw/common/bare.c sw/common/tprintf.c sw/common/exc.c
 COMMON_LINUX := sw/common/linux.c sw/common/tprintf.c
 
-$(BUILD)/sw/%.elf: sw/tests/%.c $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
+# (the assembly companions are prerequisites of every test, so editing one rebuilds)
+TESTS_S := $(wildcard sw/tests/*.S)
+SYS_S   := $(wildcard sw/sys/*.S)
+$(BUILD)/sw/%.elf: sw/tests/%.c $(TESTS_S) $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_BARE) $(LDFLAGS_BARE) -o $@ $(COMMON_BARE) $< $(call extra_src,$*) -lgcc
 	$(OBJDUMP) -d $@ > $(BUILD)/sw/$*.dis
@@ -91,17 +94,17 @@ $(BUILD)/sw/%.hex: $(BUILD)/sw/%.elf tools/bin2hex.py
 	$(OBJCOPY) -O binary $< $(BUILD)/sw/$*.bin
 	python3 tools/bin2hex.py $(BUILD)/sw/$*.bin $@
 
-$(BUILD)/sw/%.linux: sw/tests/%.c $(COMMON_LINUX) sw/common/tlib.h
+$(BUILD)/sw/%.linux: sw/tests/%.c $(TESTS_S) $(COMMON_LINUX) sw/common/tlib.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_LINUX) -o $@ $(COMMON_LINUX) $< $(call extra_src,$*)
 
 # supervisor-mode tests: bare-metal for the SoC (.elf/.hex) and for QEMU 40p (.q.elf)
 sys_src = sw/sys/$(1).c $(wildcard sw/sys/$(1).S)
-$(BUILD)/sys/%.elf: sw/sys/%.c $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
+$(BUILD)/sys/%.elf: sw/sys/%.c $(SYS_S) $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_BARE) $(LDFLAGS_BARE) -o $@ $(COMMON_BARE) $(call sys_src,$*) -lgcc
 	$(OBJDUMP) -d $@ > $(BUILD)/sys/$*.dis
-$(BUILD)/sys/%.q.elf: sw/sys/%.c $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
+$(BUILD)/sys/%.q.elf: sw/sys/%.c $(SYS_S) $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_BARE) -DPLAT_QEMU_40P $(LDFLAGS_BARE) -o $@ $(COMMON_BARE) $(call sys_src,$*) -lgcc
 $(BUILD)/sys/%.hex: $(BUILD)/sys/%.elf tools/bin2hex.py

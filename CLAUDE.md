@@ -58,7 +58,11 @@ build/linux/Vsoc_top +bin=../linux-build/out/linux-sim.bin +max_cycles=200000000
 - The pipeline reads the register file one cycle before a step executes
   (`e_*_idx`, `pre_*`, `e_rdy` in `ppc_pipe.sv`; indices from `ppc_ridx.sv`).
   A step's read indices must stay a function of the instruction and the
-  sequencer state only.
+  sequencer state only. The next step of a multi-step instruction is
+  read early on the assumption that the sequencer counter goes up by one
+  (`ms_reg_p`); any other next counter still works but costs a cycle.
+- `mtmsr` refetches what follows only if it changes MSR bits other than EE
+  and RI.
 - The effective address that leaves `ppc_exec` comes from the one-adder
   block (`ea_fast`), not from the `ea = ...` lines in the main decode block.
   A new addressing case must be added in both; Verilator stops with "one-adder

@@ -189,9 +189,11 @@ module ppc_pipe #(
     // read for them (pre_*) are registered, so EX starts from registers and
     // only has to forward from MEM and WB.
     //   - an instruction arriving from ID is read while it is in ID;
-    //   - the next step of a multi-step instruction is read in a cycle of its
-    //     own (e_rdy low), because its indices are only known once the
-    //     previous step has executed;
+    //   - the next step of a multi-step instruction is read while the current
+    //     step executes, for the step counter the sequencer is expected to
+    //     move to (always the current one plus one). Should a step ever ask
+    //     for a different counter, it is read in a cycle of its own instead
+    //     (e_rdy low);
     //   - while a step waits in EX, pre_* follow the writes WB makes.
     // pre_* always equal what the register file holds for e_*_idx this cycle.
     logic [6:0]  e_ra_idx, e_rb_idx, e_rs_idx, e_ms_idx;
@@ -385,7 +387,19 @@ module ppc_pipe #(
         .fp_aform(dn_fp_unused[0]), .fp_3op(dn_fp_unused[1]), .fp_2op(dn_fp_unused[2]),
         .fp_1op(dn_fp_unused[3]), .fp_cmpi(dn_fp_unused[4]), .fp_arith(dn_fp_unused[5])
     );
-    ppc_ridx u_ridx_m (                                 // the instruction in EX, its next step
+    // the instruction in EX, its expected next step (step counter + 1)
+    wire [6:0] ms_reg_p = ((e_opcd == 6'd46 || e_opcd == 6'd47) ? {2'b0, e_ms_active ? e_ms_reg[4:0] : e_rs}
+                                                                 : (e_ms_active ? e_ms_reg : 7'd0)) + 7'd1;
+    logic [6:0] mp_ra, mp_rb, mp_rs, mp_ms;
+    logic       mp_ruse_unused;
+    logic [5:0] mp_fp_unused;
+    ppc_ridx u_ridx_p (
+        .insn(e_insn), .ms_active(1'b1), .ms_reg(ms_reg_p),
+        .ra_idx(mp_ra), .rb_idx(mp_rb), .rs_idx(mp_rs), .ms_ridx(mp_ms), .ms_ruse(mp_ruse_unused),
+        .fp_aform(mp_fp_unused[0]), .fp_3op(mp_fp_unused[1]), .fp_2op(mp_fp_unused[2]),
+        .fp_1op(mp_fp_unused[3]), .fp_cmpi(mp_fp_unused[4]), .fp_arith(mp_fp_unused[5])
+    );
+    ppc_ridx u_ridx_m (                                 // the instruction in EX, the next step it asks for
         .insn(e_insn), .ms_active(1'b1), .ms_reg(ms_reg_n),
         .ra_idx(mn_ra), .rb_idx(mn_rb), .rs_idx(mn_rs), .ms_ridx(mn_ms), .ms_ruse(mn_ruse_unused),
         .fp_aform(mn_fp_unused[0]), .fp_3op(mn_fp_unused[1]), .fp_2op(mn_fp_unused[2]),
@@ -405,6 +419,10 @@ module ppc_pipe #(
     wire [31:0] rd_b  = rf_next(rd_rb, rf_read(rd_rb));
     wire [31:0] rd_s  = rf_next(rd_rs, rf_read(rd_rs));
     wire [31:0] rd_m  = rf_next(rd_ms, rf_read(rd_ms));
+    wire [31:0] rp_a  = rf_next(mp_ra, rf_read(mp_ra));
+    wire [31:0] rp_b  = rf_next(mp_rb, rf_read(mp_rb));
+    wire [31:0] rp_s  = rf_next(mp_rs, rf_read(mp_rs));
+    wire [31:0] rp_m  = rf_next(mp_ms, rf_read(mp_ms));
     always_ff @(posedge clk) if (rf_main_we) gpr[w.rf_idx]    <= w.rf_val;
     always_ff @(posedge clk) if (rf_up_we)   gpr_up[w.up_idx] <= w.up_val;
 
@@ -502,7 +520,10 @@ module ppc_pipe #(
             if (!e_rdy) begin                                 // read cycle of a later step
                 pre_a <= rd_a; pre_b <= rd_b; pre_s <= rd_s; pre_m <= rd_m;
                 e_rdy <= 1;
-            end else if (ms_cont) begin                       // next step: new indices, read next cycle
+            end else if (ms_cont && ms_reg_n == ms_reg_p) begin   // next step, as expected: already read
+                e_ra_idx <= mp_ra; e_rb_idx <= mp_rb; e_rs_idx <= mp_rs; e_ms_idx <= mp_ms;
+                pre_a <= rp_a; pre_b <= rp_b; pre_s <= rp_s; pre_m <= rp_m;
+            end else if (ms_cont) begin                       // some other step: new indices, read next cycle
                 e_ra_idx <= mn_ra; e_rb_idx <= mn_rb; e_rs_idx <= mn_rs; e_ms_idx <= mn_ms;
                 e_rdy <= 0;
             end else if (hold) begin                          // waiting: follow WB's writes
