@@ -30,6 +30,8 @@ make linux-test LINUX_OUT=../linux-build/out     # boot Linux on QEMU, pipeline,
 make linux-jitter LINUX_OUT=../linux-build/out   # Linux boot in lockstep with random bus wait states
 make run T=hello              # one program on the pipeline simulator
 build/ls/Vlockstep_top +img=build/sys/mmu.hex    # one test in lockstep; prints the first divergence
+build/sim1/Vsoc_top +img=build/sw/sort.hex +pipestats   # where the pipeline's cycles went, by cause
+build/linux/Vsoc_top +bin=../linux-build/out/linux-sim.bin +max_cycles=2000000000 +pipestats +cachestats  # same for the Linux boot
 ```
 
 ## How the design is organised

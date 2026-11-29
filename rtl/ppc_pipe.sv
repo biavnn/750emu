@@ -550,4 +550,105 @@ module ppc_pipe #(
             end
         end
     end
+    // ------------------------------------------------------------------
+    // Cycle accounting (simulation only; print with +pipestats)
+    //
+    // Every cycle is charged to exactly one cause, so the causes add up to
+    // the cycle count. A cycle in which EX completes a step is "retire" or
+    // "extra step"; otherwise it is charged to whatever is holding EX up, or,
+    // if EX is empty, to why the front end has nothing for it.
+    // ------------------------------------------------------------------
+`ifdef VERILATOR
+    typedef enum int {
+        C_RETIRE, C_MS_STEP, C_MS_READ, C_LD_USE, C_WALK, C_MUL, C_DIV, C_FPU, C_D_RESP, C_D_GNT, C_EX_OTHER,
+        C_I_WAIT, C_E_MISP, C_E_EXC, C_E_SYNC, C_E_TAKEN, C_E_WALK, C_E_OTHER, C_N
+    } cause_t;
+    longint unsigned cyc [C_N];
+    longint unsigned n_misp_bc, n_misp_ind, n_exc, n_sync, n_taken, n_ld, n_st, n_br, n_mul, n_div, n_fp, n_ms_insn, n_icbi;
+    int bub;            // why the front end was last emptied (a C_E_* value, 0 = no reason pending)
+    logic bub_used;
+    cause_t why;
+
+    wire st_is_mul = (e_opcd == 6'd7) || (e_opcd == 6'd31 && (e_xo9 == 9'd235 || e_xo9 == 9'd75 || e_xo9 == 9'd11));
+    wire st_is_div = (e_opcd == 6'd31) && (e_xo9 == 9'd491 || e_xo9 == 9'd459);
+    wire st_is_br  = (e_opcd == 6'd16) || (e_opcd == 6'd18) ||
+                     (e_opcd == 6'd19 && (e_xo10 == 10'd16 || e_xo10 == 10'd528));
+    wire st_i_wait = (f2_valid && f2_pend && !ibus_rvalid) || (ibus_req && !ibus_gnt);
+
+    always_comb begin
+        if (ex_go)                     why = retire ? C_RETIRE : C_MS_STEP;
+        else if (e_valid) begin
+            if (!e_rdy)                why = C_MS_READ;
+            else if (ld_use)           why = C_LD_USE;
+            else if (wk_busy || need_walk) why = C_WALK;
+            else if (mc_busy)          why = st_is_mul ? C_MUL : st_is_div ? C_DIV : C_FPU;
+            else if (!m_free)          why = C_D_RESP;
+            else if (mem_need && !dbus_gnt) why = C_D_GNT;
+            else                       why = C_EX_OTHER;
+        end else begin
+            if (wk_busy)               why = C_E_WALK;
+            else if (st_i_wait)        why = C_I_WAIT;
+            else if (bub != 0)         why = cause_t'(bub);
+            else                       why = C_E_OTHER;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            for (int i = 0; i < C_N; i++) cyc[i] <= 0;
+            n_misp_bc <= 0; n_misp_ind <= 0; n_exc <= 0; n_sync <= 0; n_taken <= 0;
+            n_ld <= 0; n_st <= 0; n_br <= 0; n_mul <= 0; n_div <= 0; n_fp <= 0; n_ms_insn <= 0; n_icbi <= 0;
+            bub <= 0; bub_used <= 0;
+        end else begin
+            cyc[why] <= cyc[why] + 1;
+            if (!e_valid && bub != 0) bub_used <= 1;
+            if (e_valid && bub_used) begin bub <= 0; bub_used <= 0; end
+            if (redirect) begin
+                bub_used <= 0;
+                if (dsi || exc)    begin bub <= C_E_EXC;  n_exc  <= n_exc + 1; end
+                else if (ctx_sync) begin bub <= C_E_SYNC; n_sync <= n_sync + 1; end
+                else begin
+                    bub <= C_E_MISP;
+                    if (e_opcd == 6'd16) n_misp_bc <= n_misp_bc + 1; else n_misp_ind <= n_misp_ind + 1;
+                end
+            end else if (irefetch) begin bub <= C_E_WALK; bub_used <= 0; end
+            else if (adv && id_taken) begin bub <= C_E_TAKEN; bub_used <= 0; n_taken <= n_taken + 1; end
+            if (ex_go && retire && !exc && !dsi) begin
+                if (ld) n_ld <= n_ld + 1;
+                if (st) n_st <= n_st + 1;
+                if (st_is_br)  n_br  <= n_br + 1;
+                if (st_is_mul) n_mul <= n_mul + 1;
+                if (st_is_div) n_div <= n_div + 1;
+                if (e_opcd == 6'd59 || e_opcd == 6'd63) n_fp <= n_fp + 1;
+                if (e_ms_active) n_ms_insn <= n_ms_insn + 1;
+                if (icbi) n_icbi <= n_icbi + 1;
+            end
+        end
+    end
+
+    final if ($test$plusargs("pipestats")) begin
+        longint unsigned tot;
+        string names [C_N];
+        names[C_RETIRE] = "retire (one per instruction)";  names[C_MS_STEP] = "extra step of multi-step insn";
+        names[C_MS_READ] = "register read for a later step"; names[C_LD_USE] = "load-use stall";
+        names[C_WALK] = "page table walk (EX waiting)";     names[C_MUL] = "integer multiply";
+        names[C_DIV] = "integer divide";                     names[C_FPU] = "FPU";
+        names[C_D_RESP] = "data bus response (D-cache miss / store)"; names[C_D_GNT] = "data bus not granted";
+        names[C_EX_OTHER] = "EX waiting, other";             names[C_I_WAIT] = "EX empty: fetch waiting (I-cache miss)";
+        names[C_E_MISP] = "EX empty: after mispredicted branch"; names[C_E_EXC] = "EX empty: after exception/interrupt";
+        names[C_E_SYNC] = "EX empty: after context-synchronising insn";
+        names[C_E_TAKEN] = "EX empty: after branch predicted taken in ID";
+        names[C_E_WALK] = "EX empty: page table walk";       names[C_E_OTHER] = "EX empty: other";
+        tot = 0;
+        for (int i = 0; i < C_N; i++) tot += cyc[i];
+        $display("pipestats: %0d cycles, %0d instructions", tot, cyc[C_RETIRE]);
+        for (int i = 0; i < C_N; i++)
+            $display("pipestats: %6.2f%%  %6.3f cyc/insn  %12d  %s", 100.0 * real'(cyc[i]) / real'(tot),
+                     real'(cyc[i]) / real'(cyc[C_RETIRE]), cyc[i], names[i]);
+        $display("pipestats: events: mispredict bc=%0d other=%0d  exceptions=%0d  ctx-sync=%0d (icbi=%0d)  taken-in-ID=%0d",
+                 n_misp_bc, n_misp_ind, n_exc, n_sync, n_icbi, n_taken);
+        $display("pipestats: retired: loads=%0d stores=%0d branches=%0d mul=%0d div=%0d fp=%0d multi-step=%0d",
+                 n_ld, n_st, n_br, n_mul, n_div, n_fp, n_ms_insn);
+    end
+`endif
 endmodule
