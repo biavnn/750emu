@@ -8,7 +8,8 @@
 
 module g3core_top #(
     parameter logic [31:0] RESET_PC = 32'h0000_0100,
-    parameter int          CACHE_SETS = 1024          // 32-byte lines per cache
+    parameter int          ICACHE_SETS = 512,  ICACHE_WAYS = 4,   // 32-byte lines per way, ways (64 KiB)
+    parameter int          DCACHE_SETS = 1024, DCACHE_WAYS = 1
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -37,14 +38,14 @@ module g3core_top #(
     logic        i_we_unused;
     logic [31:0] i_wdata_unused;
 
-    cache #(.SETS(CACHE_SETS)) u_icache (
+    cache #(.SETS(ICACHE_SETS), .WAYS(ICACHE_WAYS)) u_icache (
         .clk, .rst, .flush(icache_flush),
         .c_req(cibus_req), .c_gnt(cibus_gnt), .c_addr(cibus_addr), .c_size(2'd2), .c_we(1'b0),
         .c_wdata(32'd0), .c_rvalid(cibus_rvalid), .c_rdata(cibus_rdata),
         .m_req(ibus_req), .m_gnt(ibus_gnt), .m_addr(ibus_addr), .m_size(i_size_unused),
         .m_we(i_we_unused), .m_wdata(i_wdata_unused), .m_rvalid(ibus_rvalid), .m_rdata(ibus_rdata)
     );
-    cache #(.SETS(CACHE_SETS)) u_dcache (
+    cache #(.SETS(DCACHE_SETS), .WAYS(DCACHE_WAYS)) u_dcache (
         .clk, .rst, .flush(1'b0),
         .c_req(cdbus_req), .c_gnt(cdbus_gnt), .c_addr(cdbus_addr), .c_size(cdbus_size), .c_we(cdbus_we),
         .c_wdata(cdbus_wdata), .c_rvalid(cdbus_rvalid), .c_rdata(cdbus_rdata),

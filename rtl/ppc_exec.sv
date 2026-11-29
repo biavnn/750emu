@@ -94,7 +94,7 @@ module ppc_exec #(
     // Implemented MSR bits: EE PR FP ME FE0 SE BE FE1 IP IR DR RI
     localparam logic [31:0] MSR_MASK = 32'h0000_FF72;
 
-    logic        upd, nonplain, xpage, c_last;
+    logic        upd, nonplain, xpage, c_last, stcx, stcx_ok;
     logic [31:0] ea_base, ea_ref;
     logic [2:0]  c_nb;
     logic [1:0]  ck;
@@ -375,7 +375,7 @@ module ppc_exec #(
         spr_we = 1'b0; spr_val = vs;
         msr_we = 1'b0;
         illegal = 1'b0; priv = 1'b0; trapc = 1'b0; fpu = 1'b0; fp_impl = 1'b0; fpscr_n = fpscr; fp_mask = 32'd0; sc_c = 1'b0; rfi_c = 1'b0;
-        ctx_sync = 1'b0; sr_we = 1'b0; tlbie = 1'b0; icbi = 1'b0;
+        ctx_sync = 1'b0; sr_we = 1'b0; tlbie = 1'b0; icbi = 1'b0; stcx = 1'b0; stcx_ok = 1'b0;
         retire = 1'b1;
         ms_active_n = 1'b0; ms_reg_n = 7'd0;
         ld = 1'b0; st = 1'b0; ld_sext = 1'b0; ld_brev = 1'b0; upd = 1'b0;
@@ -624,8 +624,11 @@ module ppc_exec #(
                             10'd20: begin ld = 1; msize = 2'd2; nonplain = 1; resv_set = 1; end // lwarx
                             10'd150: begin                                                    // stwcx.
                                 nonplain = 1; msize = 2'd2; resv_clr = 1;
-                                st = resv && (resv_addr == ea);
-                                cr_n[31:28] = {2'b00, st, xer_so};
+                                // (st itself is set from stcx_ok further down, after the
+                                // page-straddle logic: that logic never applies to stwcx.,
+                                // and this keeps the address comparison out of its path)
+                                stcx = 1'b1; stcx_ok = resv && (resv_addr == ea);
+                                cr_n[31:28] = {2'b00, stcx_ok, xer_so};
                             end
 
                             // dcbz: zero the 32-byte block containing EA, one word per step
@@ -810,6 +813,8 @@ module ppc_exec #(
         if (oe_en) begin xer_n[30] = oe_ov; xer_n[31] = xer[31] | oe_ov; end
         if (rec_en)
             cr_n[31:28] = {rec_val[31], ~rec_val[31] & (|rec_val), rec_val == 32'd0, xer_n[31]};
+
+        if (stcx) st = stcx_ok;
 
         // ---------------- MSR, rfi, exceptions ----------------
         msr_n = msr;

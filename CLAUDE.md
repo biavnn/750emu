@@ -63,6 +63,15 @@ build/linux/Vsoc_top +bin=../linux-build/out/linux-sim.bin +max_cycles=200000000
   (`ms_reg_p`); any other next counter still works but costs a cycle.
 - `mtmsr` refetches what follows only if it changes MSR bits other than EE
   and RI.
+- Branch prediction (counters, target buffer) lives in `ppc_pipe.sv` and is
+  only a hint: EX checks every prediction, and ID redirects fetch when the
+  target buffer disagrees with it. Predictor contents never affect results.
+- Forwarding in EX uses registered match bits (`fe_*`) computed the cycle
+  before from the values MEM, WB and the read indices are about to take. If
+  you change when `m`, `w` or `e_*_idx` are loaded, change `fe_next` with it;
+  Verilator stops with "registered forwarding match is wrong" otherwise.
+- The test binaries in build/ depend on the compiler: GCC 13 (the container)
+  and GCC 15 (Ubuntu 26.04) give different instruction counts and CPI.
 - The effective address that leaves `ppc_exec` comes from the one-adder
   block (`ea_fast`), not from the `ea = ...` lines in the main decode block.
   A new addressing case must be added in both; Verilator stops with "one-adder
@@ -117,7 +126,9 @@ trapping FP exceptions, an interactive Linux console, the Mac OS 9 platform.
 Synthesis: `tools/vivado.sh` (Vivado 2026.2 in /opt/Xilinx, out-of-context
 place and route, about 20 min; `PART=`, `PERIOD_NS=`, `OUT=` override) and
 `tools/synth.sh` (Yosys, logic only). Results and what limits timing are in
-the README under "Synthesis results": 50 MHz on xc7a100tcsg324-1, with
-almost no slack, so re-run it after any change to EX, the MMU or the FPU. Set
+the README under "Synthesis results": 51.3 MHz on xc7a100tcsg324-1, with
+half a nanosecond of slack, so re-run it after any change to EX, the MMU, the
+caches or the FPU. Vivado 2026.2 segfaults in a post-route phys_opt_design on
+this design; that pass is off unless POST_ROUTE_PHYSOPT=1. Set
 PERIOD_NS near the expected result; a far-too-tight target makes the router
 do worse.

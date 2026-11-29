@@ -93,6 +93,11 @@ module ppc_mmu #(
         endcase
     endfunction
     wire [4:0] ms_slot = misc_slot(spr_idx);
+    // Register selects decoded from the SPR number ahead of the (late) write
+    // strobe, so the strobe is the last thing combined into each enable.
+    wire [15:0] misc_sel = ms_slot[4] ? (16'd1 << ms_slot[3:0]) : 16'd0;
+    wire        ibat_sel = (spr_idx[9:3] == 7'(528 >> 3));
+    wire        dbat_sel = (spr_idx[9:3] == 7'(536 >> 3));
 
     typedef struct packed {
         logic [23:0]     vsid;
@@ -248,10 +253,16 @@ module ppc_mmu #(
                 10'd18: dsisr <= spr_wdata;
                 10'd19: dar   <= spr_wdata;
                 10'd25: begin sdr1 <= spr_wdata; itlb_v <= '0; dtlb_v <= '0; end
-                [10'd528:10'd535]: if (spr_idx[0]) ibatl[bn] <= spr_wdata; else ibatu[bn] <= spr_wdata;
-                [10'd536:10'd543]: if (spr_idx[0]) dbatl[bn] <= spr_wdata; else dbatu[bn] <= spr_wdata;
-                default: if (ms_slot[4]) misc[ms_slot[3:0]] <= spr_wdata;
+                default: ;      // BATs and the plain-storage registers: below
             endcase
+            for (int i = 0; i < 4; i++) begin
+                if (spr_we && ibat_sel && bn == 2'(i) && !spr_idx[0]) ibatu[i] <= spr_wdata;
+                if (spr_we && ibat_sel && bn == 2'(i) &&  spr_idx[0]) ibatl[i] <= spr_wdata;
+                if (spr_we && dbat_sel && bn == 2'(i) && !spr_idx[0]) dbatu[i] <= spr_wdata;
+                if (spr_we && dbat_sel && bn == 2'(i) &&  spr_idx[0]) dbatl[i] <= spr_wdata;
+            end
+            for (int i = 0; i < 16; i++)
+                if (spr_we && misc_sel[i]) misc[i] <= spr_wdata;
             if (sr_we) sr[sr_idx] <= sr_wdata;
             if (dsi_we) begin dsisr <= dsisr_in; dar <= dar_in; end
             if (tlbie) begin

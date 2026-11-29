@@ -4,6 +4,8 @@
 #
 #   tools/vivado.sh                          # xc7a100tcsg324-1, 15 ns target
 #   PART=xc7a200tfbg484-2 PERIOD_NS=12 tools/vivado.sh
+#   PLACE_DIRECTIVE=Explore tools/vivado.sh  # another placer strategy
+#   POST_ROUTE_PHYSOPT=1 tools/vivado.sh     # extra pass after routing (can crash Vivado 2026.2)
 #
 # Needs Vivado with Artix-7 devices; found under /opt/Xilinx unless VIVADO_SETTINGS
 # points at a settings64.sh. Outputs in build/vivado/: summary.txt (WNS and Fmax),
