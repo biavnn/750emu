@@ -59,10 +59,14 @@ module cache #(
     logic [31:0] q_addr, q_wdata;
     logic [1:0]  q_size;
     logic        q_we;
-    // registered array outputs for q_addr
-    logic [31:0]     rd_word;
+    // registered array outputs for q_addr. The data array's read register is
+    // kept a plain synchronous read so it maps onto the block RAM output
+    // register; a write that lands in the cycle of the read is supplied from
+    // a separate bypass register instead.
+    logic [31:0]     ram_word, byp_word;
+    logic            byp;
+    wire  [31:0]     rd_word = byp ? byp_word : ram_word;
     logic [TAGW-1:0] rd_tag;
-    logic            rd_valid;
     logic [2:0]      cnt;
     logic            fill_cancel;
     logic [63:0]     n_hit, n_miss;
@@ -72,7 +76,11 @@ module cache #(
     wire [2:0]      q_nb   = (q_size == 2'd2) ? 3'd4 : (q_size == 2'd1) ? 3'd2 : 3'd1;
     wire            q_split = ({1'b0, q_addr[1:0]} + q_nb) > 3'd4;       // crosses a word boundary
     wire            q_cacheable = (q_addr[31:28] != 4'hF) && !q_split;
-    wire            hit    = rd_valid && (rd_tag == q_tag);
+    // The valid bits are flip-flops (they must all clear at once on a flush)
+    // and are read here, for the request being served, rather than alongside
+    // the tag when the request is accepted: that keeps their wide read
+    // multiplexer off the end of the core's request path.
+    wire            hit    = valid[q_idx] && (rd_tag == q_tag);
     wire            hit_rd = (state == LOOKUP) && q_cacheable && hit && !q_we;
 
     // big-endian byte lanes inside the cached word
@@ -99,24 +107,28 @@ module cache #(
 
     // synchronous array read: for a newly accepted request, or again after a fill
     wire             rd_en   = take || (state == REREAD);
-    wire [31:0]      rd_addr = take ? c_addr : q_addr;
+    // (no request can be accepted in REREAD, so the address need not depend on `take`)
+    wire [31:0]      rd_addr = (state == REREAD) ? q_addr : c_addr;
     wire [IW-1:0]    rd_idx  = rd_addr[5 +: IW];
     wire [IW-1:0]    q_idx2  = IW'((q_addr + 32'd3) >> 5);              // line of the last byte
 
+    // The data array's single write port: a write hit updates the word, a fill
+    // writes the line one word per response.
+    wire              dw_fill = (state == FILL_RSP) && m_rvalid;
+    wire              dw_en   = !rst && (dw_fill || (state == LOOKUP && q_we && q_cacheable && hit));
+    wire [IW+2:0]     dw_addr = dw_fill ? {q_idx, cnt} : {q_idx, q_addr[4:2]};
+    wire [31:0]       dw_data = dw_fill ? m_rdata : wr_word;
+    always_ff @(posedge clk) if (dw_en) data[dw_addr] <= dw_data;
+
     always_ff @(posedge clk) begin
         if (rd_en) begin
-            rd_word  <= data[{rd_idx, rd_addr[4:2]}];
+            ram_word <= data[{rd_idx, rd_addr[4:2]}];
+            byp      <= 1'b0;
             rd_tag   <= tags[rd_idx];
-            rd_valid <= valid[rd_idx] && !flush;
         end
-        if (flush) rd_valid <= 1'b0;
         // A request taken in the cycle a write completes must see that write.
-        if (take && wr_now) begin
-            if (q_cacheable) begin
-                if (hit && rd_addr[31:2] == q_addr[31:2]) rd_word <= wr_word;
-            end else if (q_addr[31:28] != 4'hF && (rd_idx == q_idx || rd_idx == q_idx2)) begin
-                rd_valid <= 1'b0;
-            end
+        if (take && wr_now && q_cacheable && hit && rd_addr[31:2] == q_addr[31:2]) begin
+            byp <= 1'b1; byp_word <= wr_word;
         end
 
         if (rst) begin
@@ -132,7 +144,7 @@ module cache #(
                         // (repeated harmlessly each cycle while waiting for memory to accept the write)
                         if (!q_cacheable) begin
                             if (q_addr[31:28] != 4'hF) begin valid[q_idx] <= 1'b0; valid[q_idx2] <= 1'b0; end
-                        end else if (hit) data[{q_idx, q_addr[4:2]}] <= wr_word;
+                        end   // a write hit updates the array through dw_* above
                         if (m_gnt) state <= IDLE;           // unless another request is taken below
                     end else if (!q_cacheable) begin
                         state <= FWD_REQ;
@@ -147,8 +159,7 @@ module cache #(
                 end
                 FILL_REQ: if (m_gnt) state <= FILL_RSP;
                 FILL_RSP: if (m_rvalid) begin
-                    data[{q_idx, cnt}] <= m_rdata;
-                    cnt <= cnt + 3'd1;
+                    cnt <= cnt + 3'd1;              // the word is written through dw_* above
                     if (cnt == 3'd7) begin
                         tags[q_idx] <= q_tag;
                         if (!fill_cancel && !flush) valid[q_idx] <= 1'b1;

@@ -2,7 +2,7 @@
 //
 // Given one instruction, its operand values and the current special-register
 // state, produce every architectural side effect. Everything is combinational
-// except the two iterative units inside (FPU and integer divider): while one
+// except the multi-cycle units inside (FPU, integer divider and multiplier): while one
 // of them is working, `busy` is high and the core must not complete the step.
 // Used unchanged by the single-cycle reference core (ppc_core) and the EX stage
 // of the pipelined core (ppc_pipe), so both implement identical semantics.
@@ -95,7 +95,7 @@ module ppc_exec #(
     localparam logic [31:0] MSR_MASK = 32'h0000_FF72;
 
     logic        upd, nonplain, xpage, c_last;
-    logic [31:0] ea_base;
+    logic [31:0] ea_base, ea_ref;
     logic [2:0]  c_nb;
     logic [1:0]  ck;
     logic [6:0]  sk, sn;
@@ -130,36 +130,53 @@ module ppc_exec #(
     wire [31:0] va0 = (f_ra == 5'd0) ? 32'd0 : va;
     // register selectors are kept out of the main decode block: the values they
     // select (sr_rdata, xspr_rdata) feed back into it
-    // Multi-step sequencer register selection (also outside the main block).
-    //   lmw/stmw: the register being moved; string ops: the register holding
-    //   byte sk; anything else: the hidden temporary used by page-crossing loads.
-    wire is_mw  = (opcd == 6'd46 || opcd == 6'd47);
-    wire is_str = (opcd == 6'd31) && (xo10 == 10'd597 || xo10 == 10'd533 || xo10 == 10'd725 || xo10 == 10'd661);
+    // Register-file read indices for this step, and the FP instruction
+    // classes, come from ppc_ridx (shared with the pipeline's early read).
     assign sk      = ms_active ? ms_reg : 7'd0;
     assign ms_cur  = ms_active ? ms_reg[4:0] : f_rt;
-    //   FP stores and moves: the source FPR word.
-    wire is_fpst = (opcd == 6'd54 || opcd == 6'd55) ||
-                   (opcd == 6'd31 && (xo10 == 10'd727 || xo10 == 10'd759));
-    wire is_fiw  = (opcd == 6'd31 && xo10 == 10'd983);
-    wire is_fpmv = (opcd == 6'd63) && (xo10 == 10'd72 || xo10 == 10'd40 || xo10 == 10'd264 || xo10 == 10'd136);
-    wire is_mtfsf = (opcd == 6'd63) && (xo10 == 10'd711);
-    // FP arithmetic operand routing. Step numbering (sk):
-    //   three operands (fmadd family, fsel): 0 latch frA and frC, 1 compute with frB, 2 write low word
-    //   otherwise:                           0 compute,                               1 write low word
-    wire [4:0] f_rc5   = insn[10:6];
-    wire [4:0] xo5     = insn[5:1];
-    wire fp_aform = (opcd == 6'd59 || opcd == 6'd63) && insn[5];
-    wire fp_3op   = fp_aform && (xo5 >= 5'd28 || (xo5 == 5'd23 && opcd == 6'd63));
-    wire fp_2op   = fp_aform && (xo5 == 5'd18 || xo5 == 5'd20 || xo5 == 5'd21 || xo5 == 5'd25);
-    wire fp_1op   = (opcd == 6'd63) && !insn[5] && (xo10 == 10'd12 || xo10 == 10'd14 || xo10 == 10'd15);
-    wire fp_cmpi  = (opcd == 6'd63) && !insn[5] && (xo10 == 10'd0 || xo10 == 10'd32);
-    wire fp_arith = fp_3op | fp_2op | fp_1op | fp_cmpi;
-    wire is_stfs  = (opcd == 6'd52 || opcd == 6'd53) ||
-                    (opcd == 6'd31 && (xo10 == 10'd663 || xo10 == 10'd695));
-    wire [4:0] fp_breg = ((fp_3op && sk[1:0] == 2'd0) || (fp_2op && xo5 == 5'd25)) ? f_rc5 : f_rb;
-    assign ra_idx = fp_arith ? {1'b1, f_ra, 1'b0} : {2'b0, f_ra};
-    assign rs_idx = fp_arith ? {1'b1, f_ra, 1'b1} : is_stfs ? {1'b1, f_rt, 1'b0} : {2'b0, f_rt};
-    assign rb_idx = fp_arith ? {1'b1, fp_breg, 1'b0} : {2'b0, f_rb};
+    wire [4:0] xo5 = insn[5:1];
+    logic fp_aform, fp_3op, fp_2op, fp_1op, fp_cmpi, fp_arith;
+    ppc_ridx u_ridx (
+        .insn, .ms_active, .ms_reg, .ra_idx, .rb_idx, .rs_idx, .ms_ridx, .ms_ruse,
+        .fp_aform, .fp_3op, .fp_2op, .fp_1op, .fp_cmpi, .fp_arith
+    );
+
+    // ------------------------------------------------------------------
+    // Effective address of this step's memory access, in one adder.
+    //
+    // The main block below works the address out case by case (base plus a
+    // per-step offset for the multi-step forms); written that way it is two
+    // adders in series in front of the data translation, which is the
+    // longest path in the core. This computes the same address as
+    // base + displacement + offset in a single three-input addition, and is
+    // what leaves the module. Verilator checks the two against each other on
+    // every memory access (see the end of the file), so a new addressing
+    // case must be added in both places.
+    // ------------------------------------------------------------------
+    logic [6:0]  ea_off;
+    always_comb begin
+        ea_off = {5'd0, ms_active ? ms_reg[1:0] : 2'd0};            // byte step of a page-straddling access
+        case (opcd)
+            6'd46, 6'd47: ea_off = {5'(ms_cur - f_rt), 2'b00};       // lmw / stmw: word per register
+            6'd48, 6'd49, 6'd52, 6'd53: ea_off = 7'd0;               // lfs(u), stfs(u)
+            6'd50, 6'd51, 6'd54, 6'd55: ea_off = {4'd0, sk[0], 2'b00}; // lfd(u), stfd(u): second word
+            6'd31: case (xo10)
+                10'd535, 10'd567, 10'd663, 10'd695, 10'd1014: ea_off = 7'd0;        // lfsx, stfsx, dcbz
+                10'd599, 10'd631, 10'd727, 10'd759: ea_off = {4'd0, sk[0], 2'b00};  // lfdx, stfdx
+                10'd597, 10'd533, 10'd725, 10'd661: ea_off = sk;                    // string ops: byte per step
+                default: ;
+            endcase
+            default: ;
+        endcase
+    end
+    wire [31:0] ea_disp = (opcd != 6'd31) ? simm : (xo10 == 10'd597 || xo10 == 10'd725) ? 32'd0 : vb;
+    // page offset of an ordinary access's base address (for the straddle check)
+    wire [11:0] ea_plo  = va0[11:0] + ea_disp[11:0];
+    wire [31:0] ea_o32  = {25'd0, ea_off};
+    wire [31:0] ea_s3   = va0 ^ ea_disp ^ ea_o32;                                   // carry-save: one carry chain
+    wire [31:0] ea_c3   = {((va0 & ea_disp) | (va0 & ea_o32) | (ea_disp & ea_o32)), 1'b0}[31:0];
+    wire [31:0] ea_sum  = ea_s3 + ea_c3;
+    wire [31:0] ea_fast = (opcd == 6'd31 && xo10 == 10'd1014) ? {ea_sum[31:5], sk[2:0], 2'b00} : ea_sum;
 
     logic [3:0] fop;
     always_comb begin
@@ -183,7 +200,7 @@ module ppc_exec #(
     logic fpu_done;
     ppc_fpu u_fpu (
         .clk, .rst, .req(fpu_req), .clear(step), .done(fpu_done),
-        .op(fp_go ? fop : 4'd0), .single(opcd == 6'd59 || fop == 4'd9), .rn(fpscr[1:0]), .ve(fpscr[7]),
+        .op_i(fp_go ? fop : 4'd0), .single_i(opcd == 6'd59 || fop == 4'd9), .rn_i(fpscr[1:0]), .ve_i(fpscr[7]),
         .a(!fp_go ? 64'd0 : fp_3op ? fp_a : {va, vs}),
         .b(!fp_go ? 64'd0 : {vb, v_ms}),
         .c(!fp_go ? 64'd0 : fp_3op ? fp_b : {vb, v_ms}),
@@ -201,16 +218,6 @@ module ppc_exec #(
         if (fp_cmpi) fpscr_upd[15:12] = fpu_cmp;
         fpscr_upd = fpscr_fix(fpscr_upd);
     end
-
-    assign ms_ridx = fp_arith ? {1'b1, fp_breg, 1'b1} :
-                     is_stfs  ? {1'b1, f_rt, 1'b1} :
-                     is_mw    ? {2'b0, ms_cur} :
-                     is_str   ? {2'b0, f_rt + sk[6:2]} :
-                     is_fpst  ? {1'b1, f_rt, sk[0]} :
-                     is_fiw   ? {1'b1, f_rt, 1'b1} :
-                     is_fpmv  ? {1'b1, f_rb, sk[0]} :
-                     is_mtfsf ? {1'b1, f_rb, 1'b1} : 7'd32;
-    assign ms_ruse = ms_active | is_mw | is_str | is_fpst | is_fiw | is_fpmv | is_mtfsf | fp_arith | is_stfs;
 
     // FPSCR: FEX and VX are summaries of other bits
     function automatic logic [31:0] fpscr_fix(input logic [31:0] v);
@@ -301,10 +308,19 @@ module ppc_exec #(
     // ------------------------------------------------------------------
     // Multiply / divide / shift units
     // ------------------------------------------------------------------
-    wire signed [63:0] mul_ss = 64'($signed(va)) * 64'($signed(vb));
-    wire        [63:0] mul_uu = {32'd0, va} * {32'd0, vb};
-    wire signed [63:0] mul_si = 64'($signed(va)) * 64'($signed(simm));
-    wire        mullw_ov = (mul_ss[63:32] != {32{mul_ss[31]}});
+    // One multi-cycle multiplier for mulli, mullw, mulhw and mulhwu (see ppc_mul).
+    wire        is_mulli = (opcd == 6'd7);
+    wire        is_mul   = is_mulli || ((opcd == 6'd31) && (xo9 == 9'd235 || xo9 == 9'd75 || xo9 == 9'd11));
+    wire        mul_uns  = !is_mulli && (xo9 == 9'd11);                   // mulhwu
+    wire        mul_req  = is_mul && ex_en;
+    logic       mul_done;
+    logic [63:0] mul_p;
+    wire [31:0] mul_bsel = is_mulli ? simm : vb;
+    ppc_mul u_mul (
+        .clk, .rst, .req(mul_req), .clear(step), .done(mul_done),
+        .a({~mul_uns & va[31], va}), .b({~mul_uns & mul_bsel[31], mul_bsel}), .p(mul_p)
+    );
+    wire        mullw_ov = (mul_p[63:32] != {32{mul_p[31]}});
 
     wire        div_zero = (vb == 32'd0);
     wire        div_sovf = (va == 32'h8000_0000) && (vb == 32'hFFFF_FFFF);
@@ -374,7 +390,7 @@ module ppc_exec #(
                 rec_en = opcd[0]; rec_val = add_sum;
             end
             6'd8:  begin wa_en = 1; wa_val = add_sum; xer_n[29] = add_ca; end        // subfic
-            6'd7:  begin wa_en = 1; wa_val = mul_si[31:0]; end                       // mulli
+            6'd7:  begin wa_en = 1; wa_val = mul_p[31:0]; end                       // mulli
             6'd11: cr_n[31 - 4*f_crfd -: 4] = cmp4(va, simm, 1'b1, xer_so);          // cmpi
             6'd10: cr_n[31 - 4*f_crfd -: 4] = cmp4(va, uimm, 1'b0, xer_so);          // cmpli
 
@@ -545,13 +561,13 @@ module ppc_exec #(
                         if (xo9 != 9'd266 && xo9 != 9'd40 && xo9 != 9'd104)
                             xer_n[29] = add_ca;                 // carrying forms
                     end
-                    9'd235: begin wa_en = 1; wa_val = mul_ss[31:0];                   // mullw
-                                  rec_en = f_rc; rec_val = mul_ss[31:0];
+                    9'd235: begin wa_en = 1; wa_val = mul_p[31:0];                   // mullw
+                                  rec_en = f_rc; rec_val = mul_p[31:0];
                                   oe_en = f_oe; oe_ov = mullw_ov; end
-                    9'd75:  begin wa_en = 1; wa_val = mul_ss[63:32];                  // mulhw
-                                  rec_en = f_rc; rec_val = mul_ss[63:32]; end
-                    9'd11:  begin wa_en = 1; wa_val = mul_uu[63:32];                  // mulhwu
-                                  rec_en = f_rc; rec_val = mul_uu[63:32]; end
+                    9'd75:  begin wa_en = 1; wa_val = mul_p[63:32];                  // mulhw
+                                  rec_en = f_rc; rec_val = mul_p[63:32]; end
+                    9'd11:  begin wa_en = 1; wa_val = mul_p[63:32];                  // mulhwu
+                                  rec_en = f_rc; rec_val = mul_p[63:32]; end
                     9'd491: begin wa_en = 1; wa_val = divw_r;                         // divw
                                   rec_en = f_rc; rec_val = divw_r;
                                   oe_en = f_oe; oe_ov = div_zero | div_sovf; end
@@ -758,8 +774,13 @@ module ppc_exec #(
         fsize   = msize;
         c_nb    = (msize == 2'd2) ? 3'd4 : 3'd2;
         xpage   = (ld | st) & ~nonplain &
-                  ((msize == 2'd2 && ea[11:0] > 12'hFFC) || (msize == 2'd1 && ea[11:0] == 12'hFFF));
+                  ((msize == 2'd2 && ea_plo > 12'hFFC) || (msize == 2'd1 && ea_plo == 12'hFFF));
         ck      = ms_active ? ms_reg[1:0] : 2'd0;
+        // Byte address of this step. An ordinary load or store only has later
+        // steps (ck != 0) when it straddles a page, so the address need not
+        // wait for the straddle check: that keeps the check out of the path
+        // from the address adder to the data translation.
+        if ((ld | st) & ~nonplain) ea = ea_base + {30'd0, ck};
         c_last  = ({1'b0, ck} == c_nb - 3'd1);
         if (xpage) begin
             if (ld) begin
@@ -769,7 +790,6 @@ module ppc_exec #(
             end else begin
                 st_data = (st_data >> ({3'd0, c_nb[1:0] - 2'd1 - ck} << 3)) & 32'h0000_00FF;
             end
-            ea = ea + {30'd0, ck};
             msize = 2'd0;
             if (!c_last) begin
                 next_pc = pc; retire = 1'b0; upd = 1'b0;
@@ -819,9 +839,18 @@ module ppc_exec #(
             msr_n = msr & 32'h0000_1040;                             // keep ME and IP only
             next_pc = {msr[6] ? 12'hFFF : 12'h000, exc_vec};
         end
+
+        ea_ref = ea;
+        ea = ea_fast;
     end
 
-    assign busy = (fpu_req && !fpu_done) || (div_req && !div_done);
+`ifdef VERILATOR
+    always_ff @(posedge clk)
+        if (!rst && ex_en && (ld | st) && (ea_ref != ea_fast || (!nonplain && ea_plo != ea_base[11:0])))
+            $fatal(1, "ppc_exec: one-adder EA %h differs from %h (base %h), insn %h", ea_fast, ea_ref, ea_base, insn);
+`endif
+
+    assign busy = (fpu_req && !fpu_done) || (div_req && !div_done) || (mul_req && !mul_done);
     assign fpt_a = {va, vs};
     assign fpt_b = {vb, v_ms};
     assign fplo  = fpu_res[31:0];

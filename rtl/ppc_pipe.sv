@@ -78,7 +78,19 @@ module ppc_pipe #(
     // ------------------------------------------------------------------
     // Register file: 0-31 GPRs, 32 hidden temporary (page-crossing loads),
     // 64-127 the FPRs as 32-bit halves (64+2n high word, 65+2n low word).
-    logic [31:0] gpr [128];
+    //
+    // Two results can be written in one cycle (a load with update writes the
+    // loaded value and the new base), but RAM has one write port. So there are
+    // two banks, each with its own write port: gpr for the main result, gpr_up
+    // (GPRs only) for the base update, and one flip-flop per GPR recording
+    // which bank holds its current value.
+    (* ram_style = "distributed" *) logic [31:0] gpr [128];
+    (* ram_style = "distributed" *) logic [31:0] gpr_up [32];
+    logic [31:0] gpr_in_up;
+    initial for (int i = 0; i < 32; i++) gpr_up[i] = 32'd0;
+    function automatic logic [31:0] rf_read(input logic [6:0] idx);
+        rf_read = (idx[6:5] == 2'b00 && gpr_in_up[idx[4:0]]) ? gpr_up[idx[4:0]] : gpr[idx];
+    endfunction
     logic [31:0] fpscr, fpscr_n;
     logic [63:0] fp_a, fp_b, fpt_a, fpt_b;
     logic [31:0] fp_lo, fplo;
@@ -171,20 +183,35 @@ module ppc_pipe #(
     wire [9:0] e_xo10 = e_insn[10:1];
     wire [8:0] e_xo9  = e_insn[9:1];
 
-    function automatic logic [31:0] fwd(input logic [6:0] idx);
+    //
+    // The register file is read the cycle before a step executes: the four
+    // read indices of the step that will be in EX next (e_*_idx) and the values
+    // read for them (pre_*) are registered, so EX starts from registers and
+    // only has to forward from MEM and WB.
+    //   - an instruction arriving from ID is read while it is in ID;
+    //   - the next step of a multi-step instruction is read in a cycle of its
+    //     own (e_rdy low), because its indices are only known once the
+    //     previous step has executed;
+    //   - while a step waits in EX, pre_* follow the writes WB makes.
+    // pre_* always equal what the register file holds for e_*_idx this cycle.
+    logic [6:0]  e_ra_idx, e_rb_idx, e_rs_idx, e_ms_idx;
+    logic [31:0] pre_a, pre_b, pre_s, pre_m;
+    logic        e_rdy;
+
+    function automatic logic [31:0] fwd(input logic [6:0] idx, input logic [31:0] pre);
         if      (m.valid && m.rf_we && !m.ld && m.rf_idx == idx) fwd = m.rf_val;
         else if (m.valid && m.up_we && {2'b0, m.up_idx} == idx)  fwd = m.up_val;
         else if (w.valid && w.rf_we && w.rf_idx == idx)          fwd = w.rf_val;
         else if (w.valid && w.up_we && {2'b0, w.up_idx} == idx)  fwd = w.up_val;
-        else                                                     fwd = gpr[idx];
+        else                                                     fwd = pre;
     endfunction
 
     logic [6:0] ms_ridx;
     logic       ms_ruse;
-    wire [31:0] e_va = fwd(ra_idx);
-    wire [31:0] e_vb = fwd(rb_idx);
-    wire [31:0] e_vs = fwd(rs_idx);
-    wire [31:0] e_vm = fwd(ms_ridx);
+    wire [31:0] e_va = fwd(e_ra_idx, pre_a);
+    wire [31:0] e_vb = fwd(e_rb_idx, pre_b);
+    wire [31:0] e_vs = fwd(e_rs_idx, pre_s);
+    wire [31:0] e_vm = fwd(e_ms_idx, pre_m);
 
     // Which GPR fields does the EX instruction actually read? (for load-use stalls)
     logic uses_ra, uses_rb, uses_rs;
@@ -215,8 +242,8 @@ module ppc_pipe #(
     end
 
     wire ld_use = e_valid && m.valid && m.ld &&
-                  ((uses_ra && m.rf_idx == ra_idx) || (uses_rb && m.rf_idx == rb_idx) ||
-                   (uses_rs && m.rf_idx == rs_idx) || (ms_ruse && m.rf_idx == ms_ridx));
+                  ((uses_ra && m.rf_idx == e_ra_idx) || (uses_rb && m.rf_idx == e_rb_idx) ||
+                   (uses_rs && m.rf_idx == e_rs_idx) || (ms_ruse && m.rf_idx == e_ms_idx));
 
     // ------------------------------------------------------------------
     // EX: execute
@@ -232,6 +259,8 @@ module ppc_pipe #(
     logic [1:0]  ld_pos, fsize;
     logic [9:0]  spr_idx;
     logic [1:0]  msize;
+
+    logic        base_go, ex_go;   // EX control, defined below with the stall logic
 
     ppc_exec #(.PVR(PVR)) u_exec (
         .clk, .rst, .ex_en(base_go), .step(ex_go), .busy(mc_busy),
@@ -258,7 +287,7 @@ module ppc_pipe #(
     wire e_dflt    = mem & (d_flt | (d_miss & e_nf_d));
     wire e_dwalk   = mem & d_miss & ~e_nf_d;
     wire mem_need  = mem & ~e_dflt;               // this step makes a data bus request
-    wire base_go   = e_valid && !ld_use;
+    assign base_go = e_valid && e_rdy && !ld_use;
     wire need_walk = base_go && (e_iwalk | e_dwalk);
 
     // MEM completes when its response arrives (or at once if it made no request)
@@ -269,7 +298,7 @@ module ppc_pipe #(
     // The walker may only start once MEM is empty, so the data bus is idle.
     assign wk_start = need_walk && !wk_busy && !m.valid;
     wire ex_try    = base_go && !need_walk && !wk_busy && !mc_busy && m_free;
-    wire ex_go     = ex_try && (!mem_need || dbus_gnt);   // one architectural step happens this cycle
+    assign ex_go   = ex_try && (!mem_need || dbus_gnt);   // one architectural step happens this cycle
     wire dsi       = ex_go && e_dflt;
     wire ex_commit = ex_go && !e_dflt;
     wire [31:0] dec_n = (spr_we && ex_commit && spr_idx == 10'd22) ? spr_val : dec_r - 32'd1;
@@ -279,7 +308,12 @@ module ppc_pipe #(
     wire irefetch  = wk_done && !wk_nf && e_iwalk;                // page now in the ITLB: fetch again
     wire hold      = e_valid && (!ex_go || ms_cont);              // EX keeps its instruction
 
-    assign icache_flush = ex_commit && (icbi || (spr_we && spr_idx == 10'd1008 && spr_val[11]));
+    // The flush reaches the cache the cycle after the step that asks for it
+    // (registered: it fans out to every valid bit). Both causes also refetch
+    // what follows, and that refetch is looked up in the cache a cycle later
+    // still, after the valid bits have cleared.
+    wire icache_flush_n = ex_commit && (icbi || (spr_we && spr_idx == 10'd1008 && spr_val[11]));
+    always_ff @(posedge clk) icache_flush <= !rst && icache_flush_n;
 
     assign dbus_req   = wk_busy ? wk_req   : (ex_try && mem_need);
     assign dbus_addr  = wk_busy ? wk_addr  : d_pa;
@@ -336,6 +370,44 @@ module ppc_pipe #(
     // ------------------------------------------------------------------
     // Sequential
     // ------------------------------------------------------------------
+    // Register file write ports. If both write the same register the main
+    // result wins.
+    wire rf_main_we = !rst && w.valid && w.rf_we;
+    wire rf_up_we   = !rst && w.valid && w.up_we && !(w.rf_we && w.rf_idx == {2'b0, w.up_idx});
+
+    // Early register file read (see the EX operand comment above).
+    logic [6:0] dn_ra, dn_rb, dn_rs, dn_ms, mn_ra, mn_rb, mn_rs, mn_ms;
+    logic       dn_ruse_unused, mn_ruse_unused;
+    logic [5:0] dn_fp_unused, mn_fp_unused;
+    ppc_ridx u_ridx_d (                                 // the instruction in ID, first step
+        .insn(d_insn), .ms_active(1'b0), .ms_reg(7'd0),
+        .ra_idx(dn_ra), .rb_idx(dn_rb), .rs_idx(dn_rs), .ms_ridx(dn_ms), .ms_ruse(dn_ruse_unused),
+        .fp_aform(dn_fp_unused[0]), .fp_3op(dn_fp_unused[1]), .fp_2op(dn_fp_unused[2]),
+        .fp_1op(dn_fp_unused[3]), .fp_cmpi(dn_fp_unused[4]), .fp_arith(dn_fp_unused[5])
+    );
+    ppc_ridx u_ridx_m (                                 // the instruction in EX, its next step
+        .insn(e_insn), .ms_active(1'b1), .ms_reg(ms_reg_n),
+        .ra_idx(mn_ra), .rb_idx(mn_rb), .rs_idx(mn_rs), .ms_ridx(mn_ms), .ms_ruse(mn_ruse_unused),
+        .fp_aform(mn_fp_unused[0]), .fp_3op(mn_fp_unused[1]), .fp_2op(mn_fp_unused[2]),
+        .fp_1op(mn_fp_unused[3]), .fp_cmpi(mn_fp_unused[4]), .fp_arith(mn_fp_unused[5])
+    );
+    // value the register file will hold for idx after this clock edge
+    function automatic logic [31:0] rf_next(input logic [6:0] idx, input logic [31:0] cur);
+        if      (rf_main_we && w.rf_idx == idx)        rf_next = w.rf_val;
+        else if (rf_up_we && {2'b0, w.up_idx} == idx)  rf_next = w.up_val;
+        else                                           rf_next = cur;
+    endfunction
+    wire [6:0]  rd_ra = e_rdy ? dn_ra : e_ra_idx;
+    wire [6:0]  rd_rb = e_rdy ? dn_rb : e_rb_idx;
+    wire [6:0]  rd_rs = e_rdy ? dn_rs : e_rs_idx;
+    wire [6:0]  rd_ms = e_rdy ? dn_ms : e_ms_idx;
+    wire [31:0] rd_a  = rf_next(rd_ra, rf_read(rd_ra));
+    wire [31:0] rd_b  = rf_next(rd_rb, rf_read(rd_rb));
+    wire [31:0] rd_s  = rf_next(rd_rs, rf_read(rd_rs));
+    wire [31:0] rd_m  = rf_next(rd_ms, rf_read(rd_ms));
+    always_ff @(posedge clk) if (rf_main_we) gpr[w.rf_idx]    <= w.rf_val;
+    always_ff @(posedge clk) if (rf_up_we)   gpr_up[w.up_idx] <= w.up_val;
+
     always_ff @(posedge clk) begin
         if (rst) begin
             pc_f <= RESET_PC;
@@ -345,7 +417,9 @@ module ppc_pipe #(
             e_valid <= 0; e_pc <= 0; e_insn <= 0; e_pred_pc <= 0;
             e_imiss <= 0; e_iflt <= 0; e_ifbits <= 0; e_nf_i <= 0; e_nf_d <= 0;
             e_ms_active <= 0; e_ms_reg <= 0;
-            m <= '0; w <= '0;
+            m <= '0; w <= '0; gpr_in_up <= '0;
+            e_ra_idx <= 0; e_rb_idx <= 0; e_rs_idx <= 0; e_ms_idx <= 0; e_rdy <= 1;
+            pre_a <= 0; pre_b <= 0; pre_s <= 0; pre_m <= 0;
             cr <= 0; xer <= 0; lr <= 0; ctr <= 0; msr <= 0;
             srr0 <= 0; srr1 <= 0; dec_r <= 32'hFFFF_FFFF; hid0 <= 0; hid1 <= 0;
             for (int i = 0; i < 4; i++) sprg[i] <= 0;
@@ -360,8 +434,9 @@ module ppc_pipe #(
 
             // ---- WB ----
             if (w.valid) begin
-                if (w.up_we) gpr[{2'b0, w.up_idx}] <= w.up_val;
-                if (w.rf_we) gpr[w.rf_idx] <= w.rf_val;
+                // (the two register file banks are written below)
+                if (w.rf_we && w.rf_idx[6:5] == 2'b00) gpr_in_up[w.rf_idx[4:0]] <= 1'b0;
+                if (rf_up_we) gpr_in_up[w.up_idx] <= 1'b1;
                 if (w.retire && !w.exc) instret <= instret + 64'd1;
             end
 
@@ -422,6 +497,22 @@ module ppc_pipe #(
                 if (fpt_we) begin fp_a <= fpt_a; fp_b <= fpt_b; end
                 if (fplo_we) fp_lo <= fplo;
             end
+
+            // ---- early register file read for the step in EX next cycle ----
+            if (!e_rdy) begin                                 // read cycle of a later step
+                pre_a <= rd_a; pre_b <= rd_b; pre_s <= rd_s; pre_m <= rd_m;
+                e_rdy <= 1;
+            end else if (ms_cont) begin                       // next step: new indices, read next cycle
+                e_ra_idx <= mn_ra; e_rb_idx <= mn_rb; e_rs_idx <= mn_rs; e_ms_idx <= mn_ms;
+                e_rdy <= 0;
+            end else if (hold) begin                          // waiting: follow WB's writes
+                pre_a <= rf_next(e_ra_idx, pre_a); pre_b <= rf_next(e_rb_idx, pre_b);
+                pre_s <= rf_next(e_rs_idx, pre_s); pre_m <= rf_next(e_ms_idx, pre_m);
+            end else begin                                    // the instruction in ID (if it moves to EX)
+                e_ra_idx <= dn_ra; e_rb_idx <= dn_rb; e_rs_idx <= dn_rs; e_ms_idx <= dn_ms;
+                pre_a <= rd_a; pre_b <= rd_b; pre_s <= rd_s; pre_m <= rd_m;
+            end
+            if (redirect || irefetch) e_rdy <= 1;
 
             // ---- front end ----
             if (f2_resp) begin

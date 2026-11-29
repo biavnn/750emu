@@ -72,10 +72,15 @@ Pipeline CPI with the caches in front of a memory that answers in one cycle:
 
 | Test | CPI |
 |---|---|
-| arith | 1.38 |
-| isa | 1.69 |
-| sort | 1.42 |
-| Linux boot | 1.92 |
+| arith | 1.60 |
+| isa | 1.78 |
+| sort | 1.43 |
+| Linux boot | 2.16 |
+
+(After the timing work described under "Synthesis results": the multiplier
+now takes two extra cycles, FP operations four more, and each later step of a
+multi-step instruction one more. Before it: 1.38, 1.69, 1.42, and 1.92 for a
+Linux 6.8 boot; the 2.16 is a Linux 7.0 boot, so that pair is not comparable.)
 
 These are optimistic: a real memory (DDR3) will make every cache miss far more
 expensive. On the Linux boot about 2.4% of fetches and 2.2% of data reads miss
@@ -145,7 +150,9 @@ Floating point (`rtl/ppc_fpu.sv`, IEEE 754 with PowerPC semantics):
 - the 32 FPRs live in the same register file as the GPRs as 32-bit halves; an
   FP instruction takes 2 or 3 sequencer steps (operands, compute, second word)
 - integer `divw`/`divwu` use a separate iterative divider (`rtl/ppc_div.sv`,
-  17 cycles); the execute unit raises `busy` while either unit is working
+  17 cycles) and the integer multiplies a registered multiplier
+  (`rtl/ppc_mul.sv`, 2 cycles); the execute unit raises `busy` while a unit is
+  working
 
 Checked with `make fprandtest`: random FP programs plus operands constructed to
 land on rounding ties, denormal and overflow boundaries, in all rounding modes,
@@ -166,10 +173,10 @@ FP limitations and known differences from QEMU 8.2:
 - The upper word of an `fctiw` result and FPRF after an invalid conversion are
   undefined by the architecture; g3core gives the same values as QEMU.
 - The FPU is multi-cycle: a 53x17 multiplier used four times, a divider
-  producing two quotient bits per cycle, then one cycle each for alignment,
-  the 224-bit add, normalisation and rounding (roughly 5 cycles for an add, 9
-  for a multiply, 35 for a divide). Whether those stages meet timing on an
-  FPGA is unknown until synthesis; the wide adder and shifters are the risk.
+  producing two quotient bits per cycle, and registered stages for operand
+  unpacking, special cases, alignment, the 224-bit add, normalisation,
+  denormalisation and rounding (roughly 9 cycles for an add, 13 for a
+  multiply, 39 for a divide). The slowest stage is about 20 ns on an Artix-7.
 
 MMU (`rtl/ppc_mmu.sv`, shared by both cores):
 - 4 instruction + 4 data BATs, 16 segment registers (`mtsr`/`mfsr`/`mtsrin`/`mfsrin`), SDR1
@@ -207,6 +214,8 @@ rtl/ppc_pkg.sv      shared helpers
 rtl/ppc_exec.sv     decode + execute (combinational, shared by both cores)
 rtl/ppc_fpu.sv      floating-point unit (multi-cycle)
 rtl/ppc_div.sv      iterative integer divider
+rtl/ppc_mul.sv      two-cycle integer multiplier
+rtl/ppc_ridx.sv     which registers a step reads (shared by ppc_exec and the pipeline's early read)
 rtl/ppc_mmu.sv      BATs, segments, TLBs, page table walker
 rtl/ppc_core.sv     single-cycle reference core
 rtl/ppc_pipe.sv     5-stage pipeline
@@ -285,9 +294,42 @@ test passes when both produce identical output and exit codes.
 | 4 | Caches, DDR3 (LiteDRAM), FPGA bring-up on Artix-7 |
 | 5 | mac99-style platform (OpenPIC, MacIO/KeyLargo subset, framebuffer + NDRV), OpenBIOS, Mac OS 9 |
 
+## Synthesis results
+
+`tools/vivado.sh` runs Vivado synthesis, place and route on `rtl/g3core_top.sv`
+(pipeline + both caches, out of context) and `tools/synth.sh` a quicker
+Yosys-only resource estimate. On an Artix-7 100T (xc7a100tcsg324-1, Vivado
+2026.2): about 21,600 LUTs (34%), 7,700 flip-flops, 17 block RAM tiles, 7 DSPs,
+and 50 MHz routed: a 20 ns clock is met with 0.08 ns to spare, so there is no
+margin, and a run without the extra optimisation passes in
+`tools/vivado_ooc.tcl` came out at 49.1 MHz.
+
+The first run was 37,340 LUTs, 18,175 flip-flops and 26.9 MHz. What changed:
+- the register file and TLB entries map onto LUT RAM (the register file as two
+  single-write banks plus a flag per GPR saying which bank is current);
+- cache valid bits are looked up for the registered request, and the cache
+  array address no longer depends on whether the request is accepted;
+- the integer multiplier and the FPU work from registered operands, and the
+  FPU's alignment and rounding stages are split;
+- the register file is read the cycle before a step executes (in ID for a new
+  instruction; in a cycle of its own for later steps of a multi-step one);
+- the effective address leaves `ppc_exec` from a single three-input adder
+  (base + displacement + per-step offset) instead of two adders in series,
+  and the page-straddle check has its own 12-bit adder. Verilator compares
+  the one-adder address with the case-by-case one on every memory access;
+- the instruction cache flush is registered (it arrives a cycle later, still
+  before the refetch that follows `icbi` or HID0[ICFI] is looked up).
+
+What limits it now, all within a nanosecond of each other at 19-19.4 ns: the
+chain through EX (forwarding, effective address, data TLB and BAT lookup, the
+decision to complete the step, and fan-out of that decision to the front end,
+the caches and the MMU registers) and the FPU's 224-bit add stage. Going
+meaningfully past 50 MHz means giving data translation its own stage and
+splitting that FPU stage.
+
 ## Next steps
 
-1. Rest of phase 4: a pipelined integer multiplier, a real-time time base,
+1. Rest of phase 4: data translation out of the EX cycle, a real-time time base,
    separate GPR and FPR register files, 2-way (or wider) caches, per-line `icbi`,
    2-way TLBs; then synthesis and FPGA bring-up on an Artix-7 board with DDR3.
 2. Performance: a branch target buffer and prediction in F1/F2 to win back the

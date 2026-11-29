@@ -15,6 +15,11 @@ tools/setup.sh --linux    # also builds the Linux image and boots it
 
 Developed on Ubuntu 24.04 (Verilator 5.020, GCC 13 cross-compiler, QEMU 8.2).
 
+On macOS (or any non-Ubuntu host with Docker, e.g. OrbStack), run everything
+in the same toolchain inside a container: `tools/dev.sh make test`, or
+`tools/dev.sh` for a shell. The image (`tools/docker/Dockerfile`) is built on
+first use; it runs natively on Apple Silicon. The full suite passes there.
+
 ## Everyday commands
 
 ```
@@ -46,8 +51,19 @@ build/ls/Vlockstep_top +img=build/sys/mmu.hex    # one test in lockstep; prints 
 - The pipeline's memory buses are request/grant with a later `rvalid`; one
   request outstanding per bus, and a slave grants a new request only once the
   previous response has been delivered. `rtl/cache.sv` relies on that.
-- `ppc_exec` contains two multi-cycle units (FPU, integer divider) and raises
+- `ppc_exec` contains three multi-cycle units (FPU, integer divider, integer multiplier) and raises
   `busy`; a core must not complete the step while it is high.
+- The pipeline reads the register file one cycle before a step executes
+  (`e_*_idx`, `pre_*`, `e_rdy` in `ppc_pipe.sv`; indices from `ppc_ridx.sv`).
+  A step's read indices must stay a function of the instruction and the
+  sequencer state only.
+- The effective address that leaves `ppc_exec` comes from the one-adder
+  block (`ea_fast`), not from the `ea = ...` lines in the main decode block.
+  A new addressing case must be added in both; Verilator stops with "one-adder
+  EA ... differs" if they disagree.
+- Storage that should be RAM (register file, TLB entries, cache arrays) is
+  written from its own clocked block with no reset; keep it that way or
+  Vivado turns it back into flip-flops.
 
 ## How changes are verified (please keep doing this)
 
@@ -89,6 +105,13 @@ build/ls/Vlockstep_top +img=build/sys/mmu.hex    # one test in lockstep; prints 
 
 ## Not done yet (see README for detail)
 
-Synthesis and FPGA bring-up, a branch target buffer, wider caches, `fres`/`frsqrte`,
+Timing closure and FPGA bring-up, a branch target buffer, wider caches, `fres`/`frsqrte`,
 trapping FP exceptions, an interactive Linux console, the Mac OS 9 platform.
-Nothing has been synthesised: resource and timing numbers are unknown.
+
+Synthesis: `tools/vivado.sh` (Vivado 2026.2 in /opt/Xilinx, out-of-context
+place and route, about 20 min; `PART=`, `PERIOD_NS=`, `OUT=` override) and
+`tools/synth.sh` (Yosys, logic only). Results and what limits timing are in
+the README under "Synthesis results": 50 MHz on xc7a100tcsg324-1, with
+almost no slack, so re-run it after any change to EX, the MMU or the FPU. Set
+PERIOD_NS near the expected result; a far-too-tight target makes the router
+do worse.
