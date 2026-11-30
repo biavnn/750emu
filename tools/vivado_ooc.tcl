@@ -11,7 +11,7 @@ set out    $::env(OUT)
 file mkdir $out
 
 read_verilog -sv {
-    rtl/ppc_pkg.sv rtl/ppc_fpu.sv rtl/ppc_div.sv rtl/ppc_mul.sv rtl/ppc_ridx.sv rtl/ppc_exec.sv rtl/ppc_mmu.sv
+    rtl/ppc_pkg.sv rtl/ppc_fpu.sv rtl/ppc_div.sv rtl/ppc_mul.sv rtl/ppc_ridx.sv rtl/ppc_alu2.sv rtl/ppc_pair.sv rtl/ppc_exec.sv rtl/ppc_mmu.sv
     rtl/ppc_pipe.sv rtl/cache.sv rtl/g3core_top.sv
 }
 

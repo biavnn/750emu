@@ -34,7 +34,12 @@ module soc_top #(
     output logic [31:0] tr_cr, tr_xer, tr_lr, tr_ctr, tr_msr,
     output logic        tr_exc,
     output logic        tr_st,     output logic [31:0] tr_st_addr, tr_st_data,
-    output logic [1:0]  tr_st_size
+    output logic [1:0]  tr_st_size,
+    output logic        tr2_valid,
+    output logic [31:0] tr2_pc, tr2_insn,
+    output logic        tr2_rf_we, output logic [4:0] tr2_rf_idx, output logic [31:0] tr2_rf_val,
+    output logic [31:0] tr2_cr, tr2_xer, tr2_lr, tr2_ctr, tr2_msr,
+    output logic        tr2_first
 );
     localparam int AW = $clog2(MEM_BYTES);
 
@@ -66,6 +71,9 @@ module soc_top #(
             .tr_up_we, .tr_up_idx, .tr_up_val, .tr_cr, .tr_xer, .tr_lr, .tr_ctr, .tr_msr, .tr_exc,
             .tr_st, .tr_st_addr, .tr_st_data, .tr_st_size
         );
+        // the reference core retires one step per cycle
+        assign tr2_valid = 1'b0; assign tr2_pc = '0; assign tr2_insn = '0; assign tr2_rf_we = 1'b0; assign tr2_rf_idx = '0;
+        assign tr2_rf_val = '0; assign tr2_cr = '0; assign tr2_xer = '0; assign tr2_lr = '0; assign tr2_ctr = '0; assign tr2_msr = '0; assign tr2_first = 1'b0;
         assign stall_ld_use = 0;
         assign flush_branch = 0;
     end else begin : g_pipe
@@ -79,6 +87,8 @@ module soc_top #(
         logic [1:0]  dbus_size;
         logic        cibus_req, cibus_gnt, cibus_rvalid, cdbus_req, cdbus_gnt, cdbus_we, cdbus_rvalid;
         logic [31:0] cibus_addr, cibus_rdata, cdbus_addr, cdbus_wdata, cdbus_rdata;
+        logic        cibus_rvalid2, d_rv2_unused;
+        logic [31:0] cibus_rdata2, d_rd2_unused;
         logic [1:0]  cdbus_size;
         logic        icache_flush;
 
@@ -86,10 +96,11 @@ module soc_top #(
             logic [1:0]  i_size_unused;
             logic        i_we_unused;
             logic [31:0] i_wdata_unused;
-            cache #(.SETS(ICACHE_SETS), .WAYS(ICACHE_WAYS), .PREFETCH(1)) u_icache (
+            cache #(.SETS(ICACHE_SETS), .WAYS(ICACHE_WAYS), .PREFETCH(1), .PAIR(1), .PAIR_JITTER(BUS_JITTER)) u_icache (
                 .clk, .rst, .flush(icache_flush),
                 .c_req(cibus_req), .c_gnt(cibus_gnt), .c_addr(cibus_addr), .c_size(2'd2), .c_we(1'b0),
                 .c_wdata(32'd0), .c_rvalid(cibus_rvalid), .c_rdata(cibus_rdata),
+                .c_rvalid2(cibus_rvalid2), .c_rdata2(cibus_rdata2),
                 .m_req(ibus_req), .m_gnt(ibus_gnt), .m_addr(ibus_addr), .m_size(i_size_unused),
                 .m_we(i_we_unused), .m_wdata(i_wdata_unused), .m_rvalid(ibus_rvalid), .m_rdata(ibus_rdata)
             );
@@ -97,12 +108,14 @@ module soc_top #(
                 .clk, .rst, .flush(1'b0),
                 .c_req(cdbus_req), .c_gnt(cdbus_gnt), .c_addr(cdbus_addr), .c_size(cdbus_size), .c_we(cdbus_we),
                 .c_wdata(cdbus_wdata), .c_rvalid(cdbus_rvalid), .c_rdata(cdbus_rdata),
+                .c_rvalid2(d_rv2_unused), .c_rdata2(d_rd2_unused),
                 .m_req(dbus_req), .m_gnt(dbus_gnt), .m_addr(dbus_addr), .m_size(dbus_size),
                 .m_we(dbus_we), .m_wdata(dbus_wdata), .m_rvalid(dbus_rvalid), .m_rdata(dbus_rdata)
             );
         end else begin : g_nocaches
             assign ibus_req = cibus_req; assign cibus_gnt = ibus_gnt; assign ibus_addr = cibus_addr;
             assign cibus_rvalid = ibus_rvalid; assign cibus_rdata = ibus_rdata;
+            assign cibus_rvalid2 = 1'b0; assign cibus_rdata2 = 32'd0;
             assign dbus_req = cdbus_req; assign cdbus_gnt = dbus_gnt; assign dbus_addr = cdbus_addr;
             assign dbus_size = cdbus_size; assign dbus_we = cdbus_we; assign dbus_wdata = cdbus_wdata;
             assign cdbus_rvalid = dbus_rvalid; assign cdbus_rdata = dbus_rdata;
@@ -146,16 +159,18 @@ module soc_top #(
             end
         end
 
-        ppc_pipe #(.RESET_PC(RESET_PC)) u_core (
+        ppc_pipe #(.RESET_PC(RESET_PC), .FETCH2(CACHES)) u_core (
             .clk, .rst, .irq(1'b0),
             .ibus_req(cibus_req), .ibus_gnt(cibus_gnt), .ibus_addr(cibus_addr),
             .ibus_rvalid(cibus_rvalid), .ibus_rdata(cibus_rdata), .icache_flush,
+            .ibus_rvalid2(cibus_rvalid2), .ibus_rdata2(cibus_rdata2),
             .dbus_req(cdbus_req), .dbus_gnt(cdbus_gnt), .dbus_addr(cdbus_addr), .dbus_size(cdbus_size),
             .dbus_we(cdbus_we), .dbus_wdata(cdbus_wdata), .dbus_rvalid(cdbus_rvalid), .dbus_rdata(cdbus_rdata),
             .instret, .cycles,
             .tr_valid, .tr_pc, .tr_insn, .tr_rf_we, .tr_rf_idx, .tr_rf_val,
             .tr_up_we, .tr_up_idx, .tr_up_val, .tr_cr, .tr_xer, .tr_lr, .tr_ctr, .tr_msr, .tr_exc,
             .tr_st, .tr_st_addr, .tr_st_data, .tr_st_size,
+            .tr2_valid, .tr2_pc, .tr2_insn, .tr2_rf_we, .tr2_rf_idx, .tr2_rf_val, .tr2_cr, .tr2_xer, .tr2_lr, .tr2_ctr, .tr2_msr, .tr2_first,
             .stall_ld_use, .flush_branch
         );
     end endgenerate

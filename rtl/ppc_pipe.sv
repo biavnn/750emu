@@ -38,7 +38,8 @@
 
 module ppc_pipe #(
     parameter logic [31:0] RESET_PC = 32'h0000_0100,
-    parameter logic [31:0] PVR      = 32'h0008_0301
+    parameter logic [31:0] PVR      = 32'h0008_0301,
+    parameter bit          FETCH2   = 1     // the instruction bus can return two words (ibus_rvalid2)
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -49,6 +50,8 @@ module ppc_pipe #(
     output logic [31:0] ibus_addr,
     input  logic        ibus_rvalid,
     input  logic [31:0] ibus_rdata,
+    input  logic        ibus_rvalid2,   // with ibus_rvalid: ibus_rdata2 is the word at addr + 4
+    input  logic [31:0] ibus_rdata2,
     output logic        icache_flush,   // icbi executed or HID0[ICFI] written
     // data bus (physical addresses; size 0/1/2 = byte/half/word, data right-aligned)
     output logic        dbus_req,
@@ -69,6 +72,12 @@ module ppc_pipe #(
     output logic        tr_exc,
     output logic        tr_st,     output logic [31:0] tr_st_addr, tr_st_data,
     output logic [1:0]  tr_st_size,
+    // a second step retired in the same cycle (after the one above)
+    output logic        tr2_valid,
+    output logic [31:0] tr2_pc, tr2_insn,
+    output logic        tr2_rf_we, output logic [4:0] tr2_rf_idx, output logic [31:0] tr2_rf_val,
+    output logic [31:0] tr2_cr, tr2_xer, tr2_lr, tr2_ctr, tr2_msr,
+    output logic        tr2_first,      //   this one is the older of the two
     // performance counters
     output logic [63:0] stall_ld_use,
     output logic [63:0] flush_branch
@@ -79,17 +88,21 @@ module ppc_pipe #(
     // Register file: 0-31 GPRs, 32 hidden temporary (page-crossing loads),
     // 64-127 the FPRs as 32-bit halves (64+2n high word, 65+2n low word).
     //
-    // Two results can be written in one cycle (a load with update writes the
-    // loaded value and the new base), but RAM has one write port. So there are
-    // two banks, each with its own write port: gpr for the main result, gpr_up
-    // (GPRs only) for the base update, and one flip-flop per GPR recording
-    // which bank holds its current value.
+    // Up to three results can be written in one cycle (a load with update
+    // writes the loaded value and the new base, and the second lane writes
+    // its result), but RAM has one write port. So there are three banks, each
+    // with its own write port: gpr for the main result, gpr_up (GPRs only)
+    // for the base update, gpr2 (GPRs only) for the second lane, and two
+    // flip-flops per GPR recording which bank holds its current value.
     (* ram_style = "distributed" *) logic [31:0] gpr [128];
     (* ram_style = "distributed" *) logic [31:0] gpr_up [32];
-    logic [31:0] gpr_in_up;
-    initial for (int i = 0; i < 32; i++) gpr_up[i] = 32'd0;
+    (* ram_style = "distributed" *) logic [31:0] gpr2 [32];
+    logic [1:0] gpr_sel [32];
+    initial for (int i = 0; i < 32; i++) begin gpr_up[i] = 32'd0; gpr2[i] = 32'd0; end
     function automatic logic [31:0] rf_read(input logic [6:0] idx);
-        rf_read = (idx[6:5] == 2'b00 && gpr_in_up[idx[4:0]]) ? gpr_up[idx[4:0]] : gpr[idx];
+        if (idx[6:5] == 2'b00 && gpr_sel[idx[4:0]][1])      rf_read = gpr2[idx[4:0]];
+        else if (idx[6:5] == 2'b00 && gpr_sel[idx[4:0]][0]) rf_read = gpr_up[idx[4:0]];
+        else                                                rf_read = gpr[idx];
     endfunction
     logic [31:0] fpscr, fpscr_n;
     logic [63:0] fp_a, fp_b, fpt_a, fpt_b;
@@ -108,17 +121,54 @@ module ppc_pipe #(
     // ------------------------------------------------------------------
     logic [31:0] pc_f;
 
-    // F2: one fetch in flight or waiting for ID
+    // F2: one fetch in flight or waiting for room in the queue. A fetch of the
+    // first word of an 8-byte pair asks for both words.
     logic        f2_valid;
     logic        f2_pend;                                         //   response not received yet
-    logic        f2_have;                                         //   response held in f2_insn
+    logic        f2_have, f2_have2;                               //   response held in f2_insn (and f2_insn2)
     logic        f2_kill;                                         //   wrong path: drop the response
     logic        f2_imiss, f2_iflt;
-    logic [31:0] f2_pc, f2_insn, f2_ifbits;
-    logic [31:0] f2_npc, d_npc;                                   // where fetch went after this instruction
+    logic        f2_two;                                          //   two words expected
+    logic [31:0] f2_pc, f2_insn, f2_insn2, f2_ifbits;
+    logic [31:0] f2_npc_a, f2_npc_b;                              // where fetch went after each word
 
-    logic        d_valid;  logic [31:0] d_pc, d_insn;            // F2/ID
-    logic        d_imiss, d_iflt; logic [31:0] d_ifbits;          //   fetch marker
+    // Fetched instructions wait in a four-entry queue. ID is its first entry
+    // (d_*); the second (d2_*) can go to EX with it, in the second lane.
+    typedef struct packed {
+        logic [31:0] pc, insn, npc, ifbits;
+        logic        seq;                                         // npc == pc + 4
+        logic        imiss, iflt;                                 // fetch marker
+        logic        bhit, bstr;                                  // target buffer entry used
+        ppc_pkg::pclass_t k;                                      // what it reads and writes, for pairing
+        logic [1:0]  bht;                                         // branch counter read for it
+        logic [11:0] bidx;                                        //   and where from
+    } fq_t;
+    fq_t         fq [4];
+    logic [2:0]  fq_cnt;
+    // The instruction ID treats as "the" instruction (branch prediction, the
+    // first lane in EX) is the first entry, or, when the first two swap
+    // roles (see ppc_pair), the second.
+    logic        swap_take;
+    fq_t         l1;
+    assign       l1 = swap_take ? fq[1] : fq[0];
+    wire         d_valid  = (fq_cnt != 3'd0);
+    wire [31:0]  d_pc     = l1.pc;
+    wire [31:0]  d_insn   = l1.insn;
+    wire [31:0]  d_npc    = l1.npc;
+    wire [31:0]  d_ifbits = l1.ifbits;
+    wire         d_imiss  = l1.imiss;
+    wire         d_iflt   = l1.iflt;
+    wire         d_bhit   = l1.bhit;
+    wire         d_bstr   = l1.bstr;
+    wire         d2_valid = (fq_cnt >= 3'd2);
+    wire [31:0]  d2_insn  = swap_take ? fq[0].insn : fq[1].insn;   // the second lane's instruction
+    wire [31:0]  d2_pc    = swap_take ? fq[0].pc   : fq[1].pc;
+    logic        e_swap;                                          // the second lane holds the older instruction
+    logic        e_late;                                          // swapped, and the first lane's bc is checked next cycle
+    logic        e_ptk;                                           //   it was predicted taken
+    logic [BHT_HIST-1:0] e_gh;                                    //   history before it
+    logic        solo;                                            // no sharing until an instruction has retired
+    logic        e2_valid; logic [31:0] e2_pc, e2_insn;          // second lane in EX
     logic        e_valid;  logic [31:0] e_pc, e_insn;            // ID/EX
     logic        e_imiss, e_iflt; logic [31:0] e_ifbits;
     logic        e_nf_i, e_nf_d;                                  // walker found no PTE
@@ -126,6 +176,15 @@ module ppc_pipe #(
     logic        e_bp_cond, e_bp_pred, e_bp_bias;                 // conditional bc: predicted taken, static bias
     logic        e_ms_active; logic [6:0] e_ms_reg;               // multi-step sequencer
     logic        resv;        logic [31:0] resv_addr;             // lwarx reservation
+
+    typedef struct packed {                                       // second lane: a GPR result at most
+        logic        valid;
+        logic [31:0] pc, insn;
+        logic        rf_we;      logic [4:0] rf_idx; logic [31:0] rf_val;
+        logic [31:0] cr, xer, lr, ctr, msr;
+        logic        first;                                       // older than the first lane's step
+    } stage2_t;
+    stage2_t m2, w2;
 
     typedef struct packed {
         logic        valid;
@@ -175,10 +234,10 @@ module ppc_pipe #(
     //       small return-address stack that ID maintains (push on bl, pop on blr).
     localparam int BHT_BITS = 12;                 // 4096 counters
     localparam int BHT_HIST = 6;                  // conditional-branch directions mixed into the index
-    localparam int BTB_BITS = 12;                 // 4096 targets (block RAM)
+    localparam int BTB_BITS = 12;                 // 4096 targets (block RAM), one per 8-byte pair
     localparam int BTB_TAGW = 8;
     localparam int BTB_TGTW = 20;                 // target bits [21:2]; the rest come from the PC
-    localparam int BTB_W    = 3 + BTB_TAGW + BTB_TGTW;   // {valid, return, tag, target, strong}
+    localparam int BTB_W    = 4 + BTB_TAGW + BTB_TGTW;   // {valid, return, slot, tag, target, strong}
     localparam int RAS_BITS = 3;                  // 8 return addresses
     (* ram_style = "distributed" *) logic [1:0] bht [1 << BHT_BITS];
     (* ram_style = "block" *)       logic [BTB_W-1:0] btb [1 << BTB_BITS];
@@ -198,24 +257,35 @@ module ppc_pipe #(
     logic                btb_byp;
     wire  [BTB_W-1:0]    btb_q = btb_byp ? btb_bd : btb_m;
     logic [BTB_BITS-1:0] btb_ra;
-    wire        btb_cur = btb_ra == pc_f[2 +: BTB_BITS];
+    wire        btb_cur = btb_ra == pc_f[3 +: BTB_BITS];
     // After a redirect from EX there was no time to read the block RAM for the
     // new PC, so a small copy of the most recent entries (LUT RAM, read in
     // the same cycle) stands in for that one fetch.
     localparam int BTS_BITS = 6;
     (* ram_style = "distributed" *) logic [BTB_W + BTB_BITS - BTS_BITS - 1:0] bts [1 << BTS_BITS];
     initial for (int i = 0; i < (1 << BTS_BITS); i++) bts[i] = '0;
-    wire [BTB_W + BTB_BITS - BTS_BITS - 1:0] bts_q = bts[pc_f[2 +: BTS_BITS]];
-    wire        bts_ok  = bts_q[BTB_W +: BTB_BITS - BTS_BITS] == pc_f[2 + BTS_BITS +: BTB_BITS - BTS_BITS];
+    wire [BTB_W + BTB_BITS - BTS_BITS - 1:0] bts_q = bts[pc_f[3 +: BTS_BITS]];
+    wire        bts_ok  = bts_q[BTB_W +: BTB_BITS - BTS_BITS] == pc_f[3 + BTS_BITS +: BTB_BITS - BTS_BITS];
     wire [BTB_W-1:0] btb_e = btb_cur ? btb_q : bts_q[BTB_W-1:0];
     wire        btb_hit = btb_e[BTB_W-1] && (btb_cur || bts_ok) &&
-                          btb_e[BTB_TGTW + 1 +: BTB_TAGW] == pc_f[2 + BTB_BITS +: BTB_TAGW];
-    wire [31:0] f_npc   = !btb_hit ? pc_f + 32'd4 : btb_e[BTB_W-2] ? ras_top
-                                   : {pc_f[31:BTB_TGTW+2], btb_e[BTB_TGTW:1], 2'b00};
+                          btb_e[BTB_TGTW + 1 +: BTB_TAGW] == pc_f[3 + BTB_BITS +: BTB_TAGW];
+    // The entry names one word of the pair (slot) as a taken branch.
+    wire        btb_slot = btb_e[BTB_W-3];
+    wire        f_use0  = btb_hit && !btb_slot && !pc_f[2];      // the first word of an aligned fetch
+    wire        f_use1  = btb_hit && btb_slot;                   // the odd word
+    wire [31:0] btb_tgt = btb_e[BTB_W-2] ? ras_top : {pc_f[31:BTB_TGTW+2], btb_e[BTB_TGTW:1], 2'b00};
+    wire        f_two   = FETCH2 && !pc_f[2] && !f_use0;          // fetch both words of the pair
+    wire        f_bhit_a = pc_f[2] ? f_use1 : f_use0;
+    wire [31:0] f_npc_a = f_bhit_a ? btb_tgt : pc_f + 32'd4;      // after the word at pc_f
+    wire [31:0] f_npc_b = f_use1 ? btb_tgt : pc_f + 32'd8;        // after the word at pc_f + 4
+    wire [31:0] f_npc   = f_two ? f_npc_b : f_npc_a;
 
-    logic                f2_bhit, f2_bstr, d_bhit, d_bstr;   // target buffer entry used for this fetch
-    logic [1:0]          d_bht;                   // counter read for the instruction in ID
-    logic [BHT_BITS-1:0] d_bidx, e_bidx;          //   and where it came from
+    logic                f2_bhit_a, f2_bhit_b, f2_bstr;      // target buffer entry used for this fetch
+    logic [BHT_BITS-1:0] e_bidx;
+    // The counter is read as the instruction enters the queue (with the
+    // history as it is then), so ID starts from a registered prediction.
+    wire  [BHT_BITS-1:0] d_bidx = l1.bidx[BHT_BITS-1:0];
+    wire  [1:0]          d_bht  = l1.bht;
     wire        d_is_lr  = (d_opcd == 6'd19) && (d_insn[10:1] == 10'd16);
     wire        d_is_ctr = (d_opcd == 6'd19) && (d_insn[10:1] == 10'd528);
     wire        d_always = d_bo[4] & d_bo[2];
@@ -255,6 +325,18 @@ module ppc_pipe #(
     wire        id_ret  = d_is_lr && !d_insn[0];                       // a return: pops the stack
     wire        id_call = (d_opcd == 6'd18 || d_is_ctr || d_is_lr) && d_insn[0];   // bl, bctrl, blrl
 
+    // Can the first two instructions in the queue go to EX together?
+    logic q_pair, q_swap, q_late;
+    ppc_pair u_pair (
+        .q0_insn(fq[0].insn), .q1_insn(fq[1].insn), .k0(fq[0].k), .k1(fq[1].k),
+        .pair(q_pair), .swap(q_swap), .late(q_late)
+    );
+    wire q_clean = d2_valid && !solo && !fq[0].imiss && !fq[0].iflt && !fq[1].imiss && !fq[1].iflt;
+    // (swap_take must not depend on the prediction below: it selects what is predicted)
+    assign swap_take = q_clean && q_swap && fq[0].seq;
+    wire pair_take = q_clean && q_pair && fq[1].seq && !id_mis && !id_wait;
+    wire two_take  = pair_take || swap_take;
+
     // ------------------------------------------------------------------
     // EX: operand fetch with forwarding
     // ------------------------------------------------------------------
@@ -283,15 +365,19 @@ module ppc_pipe #(
     logic        e_rdy;
 
     //
-    // Whether a read index equals the register MEM or WB is writing is also
-    // worked out the cycle before (fe_*: {MEM result, MEM base update, WB
-    // result, WB base update}), from the values the pipeline registers are
-    // about to take, so forwarding in EX is a select on registered bits.
-    logic [3:0]  fe_a, fe_b, fe_s, fe_m;
+    // Whether a read index equals a register MEM or WB is writing is also
+    // worked out the cycle before (fe_*: {MEM lane 2, MEM result, MEM base
+    // update, WB lane 2, WB result, WB base update}, youngest first), from
+    // the values the pipeline registers are about to take, so forwarding in
+    // EX is a select on registered bits.
+    logic [5:0]  fe_a, fe_b, fe_s, fe_m, fe2_a, fe2_b, fe2_s;
+    logic [31:0] pre2_a, pre2_b, pre2_s;                          // second lane's operands, read early too
 
-    function automatic logic [31:0] fwd(input logic [3:0] fe, input logic [31:0] pre);
-        if      (m.valid && m.rf_we && !m.ld && fe[3]) fwd = m.rf_val;
-        else if (m.valid && m.up_we && fe[2])          fwd = m.up_val;
+    function automatic logic [31:0] fwd(input logic [5:0] fe, input logic [31:0] pre);
+        if      (m2.valid && m2.rf_we && fe[5])        fwd = m2.rf_val;
+        else if (m.valid && m.rf_we && !m.ld && fe[4]) fwd = m.rf_val;
+        else if (m.valid && m.up_we && fe[3])          fwd = m.up_val;
+        else if (w2.valid && w2.rf_we && fe[2])        fwd = w2.rf_val;
         else if (w.valid && w.rf_we && fe[1])          fwd = w.rf_val;
         else if (w.valid && w.up_we && fe[0])          fwd = w.up_val;
         else                                           fwd = pre;
@@ -304,37 +390,28 @@ module ppc_pipe #(
     wire [31:0] e_vs = fwd(fe_s, pre_s);
     wire [31:0] e_vm = fwd(fe_m, pre_m);
 
+    // Second lane: executes in the cycle the first lane's instruction completes.
+    logic        x_rd_ra, x_rd_rb, x_rd_rs, x_rd_ca_unused, x_ok_unused, x_wr_en, x_cr_we, x_ca_we, x_ca;
+    logic [4:0]  x_wr_idx;
+    logic [2:0]  x_cr_fld;
+    logic [3:0]  x_cr_val;
+    logic [31:0] x_val;
+    ppc_alu2 u_alu2 (
+        .insn(e2_insn), .va(fwd(fe2_a, pre2_a)), .vb(fwd(fe2_b, pre2_b)), .vs(fwd(fe2_s, pre2_s)),
+        .xer_so(xer[31]), .xer_ca(xer[29]),
+        .ok(x_ok_unused), .rd_ra(x_rd_ra), .rd_rb(x_rd_rb), .rd_rs(x_rd_rs), .rd_ca(x_rd_ca_unused),
+        .wr_en(x_wr_en), .wr_idx(x_wr_idx), .cr_we(x_cr_we), .cr_fld(x_cr_fld), .ca_we(x_ca_we),
+        .wr_val(x_val), .cr_val(x_cr_val), .ca(x_ca)
+    );
+
     // Which GPR fields does the EX instruction actually read? (for load-use stalls)
-    logic uses_ra, uses_rb, uses_rs;
-    always_comb begin
-        uses_ra = 1'b1; uses_rb = 1'b0; uses_rs = 1'b1;
-        case (e_opcd)
-            6'd16, 6'd18, 6'd19: begin uses_ra = 0; uses_rs = 0; end               // branches, CR ops
-            6'd14, 6'd15, 6'd12, 6'd13, 6'd8, 6'd7, 6'd11, 6'd10,                  // D-form arith/cmp
-            6'd32, 6'd33, 6'd34, 6'd35, 6'd40, 6'd41, 6'd42, 6'd43,                // D-form loads
-            6'd46, 6'd47: uses_rs = 0;                                             // lmw / stmw (stmw uses ms_cur)
-            6'd23: uses_rb = 1;                                                    // rlwnm
-            6'd59, 6'd63: uses_rb = 1;                                             // FP: all ports may be read
-            6'd31: begin
-                uses_rb = 1;
-                case (e_xo9)
-                    9'd266, 9'd10, 9'd138, 9'd234, 9'd202, 9'd40, 9'd8, 9'd136, 9'd232,
-                    9'd200, 9'd104, 9'd235, 9'd75, 9'd11, 9'd491, 9'd459: uses_rs = 0;
-                    default: case (e_xo10)
-                        10'd0, 10'd32, 10'd19, 10'd83, 10'd339, 10'd371, 10'd512,
-                        10'd23, 10'd55, 10'd87, 10'd119, 10'd279, 10'd311, 10'd343, 10'd375,
-                        10'd534, 10'd790: uses_rs = 0;
-                        default: ;
-                    endcase
-                endcase
-            end
-            default: ;
-        endcase
-    end
+    wire uses_ra, uses_rb, uses_rs;
+    assign {uses_ra, uses_rb, uses_rs} = ppc_pkg::gpr_uses(e_insn);
 
     wire ld_use = e_valid && m.valid && m.ld &&
-                  ((uses_ra && fe_a[3]) || (uses_rb && fe_b[3]) ||
-                   (uses_rs && fe_s[3]) || (ms_ruse && fe_m[3]));
+                  ((uses_ra && fe_a[4]) || (uses_rb && fe_b[4]) ||
+                   (uses_rs && fe_s[4]) || (ms_ruse && fe_m[4]) ||
+                   (e2_valid && ((x_rd_ra && fe2_a[4]) || (x_rd_rb && fe2_b[4]) || (x_rd_rs && fe2_s[4]))));
 
     // ------------------------------------------------------------------
     // EX: execute
@@ -353,9 +430,40 @@ module ppc_pipe #(
 
     logic        base_go, ex_go;   // EX control, defined below with the stall logic
 
+    // Swapped order: the second lane holds the older instruction (X), and
+    // ppc_exec the younger (Y). X is committed in the cycle Y executes its
+    // first step, whatever becomes of Y. An interrupt that Y's step would
+    // take belongs before X instead: it is taken with X's address and X is
+    // not executed.
+    //
+    // Y does not see X's CR result (ppc_pair makes sure it does not need it)
+    // except when Y is a conditional branch: then Y completes as predicted,
+    // and the prediction is checked in the next cycle against the CR that X
+    // wrote (lb_*). If it was wrong, whatever is in EX by then is stopped
+    // before it does anything and fetch is redirected.
+    wire        take_int_pre = (irq | dec_pend) & msr[15] & ~e_ms_active;
+    wire        sw_act  = e2_valid && e_swap;                    // X still to be committed
+    wire        sw_int  = sw_act && take_int_pre;
+    wire [4:0]  x_sh    = {x_cr_fld, 2'b00};
+    wire [31:0] cr_x    = x_cr_we ? ((cr & ~(32'hF000_0000 >> x_sh)) | ({x_cr_val, 28'd0} >> x_sh)) : cr;
+    logic        lb_valid, lb_bo4, lb_bo3, lb_ctr_ok, lb_ptk, lb_bias;
+    logic [4:0]  lb_bi;
+    logic [31:0] lb_pc, lb_insn;
+    logic [BHT_BITS-1:0] lb_bidx;
+    logic [BHT_HIST-1:0] lb_gh;
+    wire         lb_taken = lb_ctr_ok && (lb_bo4 || (cr[5'd31 - lb_bi] == lb_bo3));
+    wire         late_mis = lb_valid && (lb_taken != lb_ptk);
+    wire [31:0]  lb_dest  = !lb_taken ? lb_pc + 32'd4
+                          : lb_pc + {{16{lb_insn[15]}}, lb_insn[15:2], 2'b00};   // (never the absolute form: see ppc_pair)
+    wire [31:0] e_pc_x  = sw_int ? e2_pc : e_pc;
+    // If the decrementer expires on X's step, Y's step has to take the
+    // interrupt, which it cannot know in the same cycle: both are sent back
+    // to be fetched again and executed one at a time.
+    wire        swap_blk = e_valid && sw_act && (dec_r == 32'd0);
+
     ppc_exec #(.PVR(PVR)) u_exec (
         .clk, .rst, .ex_en(base_go), .step(ex_go), .busy(mc_busy),
-        .insn(e_insn), .pc(e_pc),
+        .insn(e_insn), .pc(e_pc_x),
         .va(e_va), .vb(e_vb), .vs(e_vs), .v_ms(e_vm),
         .ms_active(e_ms_active), .ms_reg(e_ms_reg), .resv, .resv_addr, .fpscr, .fpscr_n,
         .fp_a, .fp_b, .fp_lo, .fpt_we, .fpt_a, .fpt_b, .fplo_we, .fplo, .ra_idx, .rb_idx, .rs_idx, .ld_s2d,
@@ -378,7 +486,7 @@ module ppc_pipe #(
     wire e_dflt    = mem & (d_flt | (d_miss & e_nf_d));
     wire e_dwalk   = mem & d_miss & ~e_nf_d;
     wire mem_need  = mem & ~e_dflt;               // this step makes a data bus request
-    assign base_go = e_valid && e_rdy && !ld_use;
+    assign base_go = e_valid && e_rdy && !ld_use && !swap_blk && !late_mis;
     wire need_walk = base_go && (e_iwalk | e_dwalk);
 
     // MEM completes when its response arrives (or at once if it made no request)
@@ -393,11 +501,27 @@ module ppc_pipe #(
     wire dsi       = ex_go && e_dflt;
     wire ex_commit = ex_go && !e_dflt;
     wire [31:0] dec_n = (spr_we && ex_commit && spr_idx == 10'd22) ? spr_val : dec_r - 32'd1;
+    // both sums are ready before it is known whether one or two steps complete
+    (* keep = "true" *) wire [63:0] tb_p1 = tb + 64'd1;
+    (* keep = "true" *) wire [63:0] tb_p2 = tb + 64'd2;
+    (* keep = "true" *) wire [31:0] dec_n2 = dec_r - 32'd2;                           // (an instruction that writes DEC never shares a cycle)
     wire ms_cont   = ex_commit && ms_active_n;                    // multi-step instruction continues
-    wire redirect  = ex_go && (dsi || exc || ctx_sync || (retire && next_pc != e_pred_pc));
-    wire [31:0] redirect_pc = dsi ? ppc_pkg::exc_vector(msr, 20'h00300) : next_pc;
+    wire e_mis     = retire && !e_late && next_pc != e_pred_pc;    // (a late-checked branch is taken as predicted for now)
+    wire redirect  = late_mis || swap_blk || (ex_go && (dsi || exc || ctx_sync || e_mis));
+    wire [31:0] redirect_pc = late_mis ? lb_dest : swap_blk ? e2_pc : dsi ? ppc_pkg::exc_vector(msr, 20'h00300) : next_pc;
     wire irefetch  = wk_done && !wk_nf && e_iwalk;                // page now in the ITLB: fetch again
-    wire hold      = e_valid && (!ex_go || ms_cont);              // EX keeps its instruction
+    // The second lane's instruction completes with the first lane's, unless
+    // that one is redirected (exception, misprediction: the second is then on
+    // the wrong path) or the decrementer expires between the two. In the
+    // last case the second instruction has to be able to take the interrupt,
+    // so it moves over to the first lane and executes there (demote).
+    wire b_fin     = e2_valid && ex_go && (e_swap || retire);
+    wire b_blk     = !e_swap && (dec_r == 32'd0);                 // (the first of the two never writes DEC)
+    wire b_go      = b_fin && (e_swap ? !take_int_pre : (!redirect && !b_blk));
+    wire demote    = b_fin && !e_swap && !redirect && b_blk;
+    wire [31:0] cr_c  = (b_go && x_cr_we) ? ((cr_n & ~(32'hF000_0000 >> x_sh)) | ({x_cr_val, 28'd0} >> x_sh)) : cr_n;
+    wire [31:0] xer_c = (b_go && x_ca_we) ? {xer_n[31:30], x_ca, xer_n[28:0]} : xer_n;
+    wire hold      = e_valid && (!ex_go || ms_cont || (b_fin && b_blk));   // EX keeps an instruction
 
     // The flush reaches the cache the cycle after the step that asks for it
     // (registered: it fans out to every valid bit). Both causes also refetch
@@ -419,12 +543,65 @@ module ppc_pipe #(
     wire kill_front = redirect || irefetch || (adv && id_mis);    // everything younger than ID/EX is wrong-path
     wire f2_resp    = f2_valid && f2_pend && ibus_rvalid;
     wire f2_ready   = f2_valid && !f2_kill && (!f2_pend || ibus_rvalid);
-    wire f2_take    = adv && !id_wait && !id_mis && f2_ready;                // F2 moves to ID
-    wire [31:0] f2_insn_now = (f2_imiss | f2_iflt) ? 32'd0 : f2_have ? f2_insn : ibus_rdata;
-    wire f1_can     = !kill_front && (!f2_valid || f2_take);
+    wire f2_mark    = f2_imiss | f2_iflt;
+    wire [31:0] f2_w0 = f2_mark ? 32'd0 : f2_have ? f2_insn : ibus_rdata;
+    wire [31:0] f2_w1 = f2_have ? f2_insn2 : ibus_rdata2;
+    wire f2_got2    = f2_have ? f2_have2 : ibus_rvalid2;
+    wire f2_push2   = f2_two && !f2_mark && f2_got2;
+    // Two words were expected but one came (memory that is not cached):
+    // fetch goes back for the second.
+    wire f2_short   = f2_two && !f2_mark && !f2_got2;
+    wire f2_take    = f2_ready && (fq_cnt <= 3'd2);                  // F2 moves into the queue (or is dropped: kill_front)
+    wire f1_can     = !kill_front && (!f2_valid || (f2_take && !f2_short));
     assign ibus_req  = f1_can && i_ok;
     assign ibus_addr = i_pa;
     wire f1_go      = f1_can && (!i_ok || ibus_gnt);              // fetch issued, or marker created
+
+    // queue: entries leave from the front (to EX) and arrive at the back (from F2)
+    wire [2:0] fq_pop = !(d_valid && !id_wait) ? 3'd0 : two_take ? 3'd2 : 3'd1;   // if ID moves to EX (adv)
+    fq_t fq_p0, fq_p1;
+    // each word's pairing class and branch counter, as it enters the queue
+    ppc_pkg::pclass_t pk0, pk1;
+    for (genvar g = 0; g < 2; g++) begin : g_cls
+        wire [31:0] w = (g == 0) ? f2_w0 : f2_w1;
+        logic s_ok, s_wr_en, s_ca_we, s_cr_we, s_rd_ra, s_rd_rb, s_rd_rs, s_rd_ca, s_ca_unused;
+        logic [4:0] s_wr_idx; logic [2:0] s_crf_unused; logic [31:0] s_val_unused; logic [3:0] s_crv_unused;
+        ppc_pkg::pclass_t k;
+        ppc_alu2 u_dec (
+            .insn(w), .va(32'd0), .vb(32'd0), .vs(32'd0), .xer_so(1'b0), .xer_ca(1'b0),
+            .ok(s_ok), .rd_ra(s_rd_ra), .rd_rb(s_rd_rb), .rd_rs(s_rd_rs), .rd_ca(s_rd_ca),
+            .wr_en(s_wr_en), .wr_idx(s_wr_idx), .cr_we(s_cr_we), .cr_fld(s_crf_unused), .ca_we(s_ca_we),
+            .wr_val(s_val_unused), .cr_val(s_crv_unused), .ca(s_ca_unused)
+        );
+        ppc_pclass u_cls (.insn(w), .s_ok, .s_wr_en, .s_ca_we, .s_cr_we, .s_rd_ra, .s_rd_rb, .s_rd_rs, .s_rd_ca, .s_wr_idx, .k);
+    end
+    assign pk0 = g_cls[0].k;
+    assign pk1 = g_cls[1].k;
+    wire [BHT_BITS-1:0] f2_bidx0 = f2_pc[2 +: BHT_BITS] ^ {ghist, {(BHT_BITS-BHT_HIST){1'b0}}};
+    wire [BHT_BITS-1:0] f2_bidx1 = f2_bidx0 ^ BHT_BITS'(1);        // (the second word is at an odd word address)
+    always_comb begin
+        fq_p0 = '0; fq_p1 = '0;
+        fq_p0.k = pk0; fq_p0.bidx = 12'(f2_bidx0); fq_p0.bht = bht[f2_bidx0];
+        fq_p1.k = pk1; fq_p1.bidx = 12'(f2_bidx1); fq_p1.bht = bht[f2_bidx1];
+        fq_p0.pc = f2_pc;          fq_p0.insn = f2_w0;  fq_p0.npc = f2_npc_a;  fq_p0.ifbits = f2_ifbits;
+        fq_p0.seq = !f2_bhit_a;    fq_p0.imiss = f2_imiss; fq_p0.iflt = f2_iflt;
+        fq_p0.bhit = f2_bhit_a;    fq_p0.bstr = f2_bstr;
+        fq_p1.pc = f2_pc + 32'd4;  fq_p1.insn = f2_w1;  fq_p1.npc = f2_npc_b;
+        fq_p1.seq = !f2_bhit_b;    fq_p1.bhit = f2_bhit_b; fq_p1.bstr = f2_bstr;
+    end
+    // Whether ID moves is known late in the cycle (it depends on EX), so both
+    // outcomes are worked out and that signal only selects between them.
+    wire [2:0] fq_push = f2_take ? (f2_push2 ? 3'd2 : 3'd1) : 3'd0;
+    wire [2:0] fq_cnt_s = fq_cnt + fq_push;                       // ID stays
+    wire [2:0] fq_cnt_a = fq_cnt - fq_pop + fq_push;              // ID moves
+    fq_t fq_s [4], fq_a [4];
+    always_comb
+        for (int i = 0; i < 4; i++) begin
+            fq_s[i] = (3'(i) == fq_cnt) ? fq_p0 : (3'(i) == fq_cnt + 3'd1) ? fq_p1 : fq[i];
+            if      (3'(i) + fq_pop <  fq_cnt)         fq_a[i] = fq[2'(3'(i) + fq_pop)];
+            else if (3'(i) + fq_pop == fq_cnt)         fq_a[i] = fq_p0;
+            else                                       fq_a[i] = fq_p1;
+        end
 
     wire [31:0] d_fbits_x = d_flt ? d_fbits : 32'h4000_0000;
 
@@ -456,6 +633,10 @@ module ppc_pipe #(
     assign tr_up_we  = w.up_we;   assign tr_up_idx = w.up_idx;  assign tr_up_val = w.up_val;
     assign tr_cr = w.cr; assign tr_xer = w.xer; assign tr_lr = w.lr; assign tr_ctr = w.ctr;
     assign tr_msr = w.msr; assign tr_exc = w.exc;
+    assign tr2_valid = w2.valid;  assign tr2_pc = w2.pc;  assign tr2_insn = w2.insn;
+    assign tr2_rf_we = w2.rf_we;  assign tr2_rf_idx = w2.rf_idx;  assign tr2_rf_val = w2.rf_val;
+    assign tr2_first = w2.first;
+    assign tr2_cr = w2.cr; assign tr2_xer = w2.xer; assign tr2_lr = w2.lr; assign tr2_ctr = w2.ctr; assign tr2_msr = w2.msr;
     assign tr_st = w.st; assign tr_st_addr = w.ea; assign tr_st_data = w.st_data; assign tr_st_size = w.size;
 
     // ------------------------------------------------------------------
@@ -469,20 +650,22 @@ module ppc_pipe #(
     // not-taken prediction (a loop's exit) instead of being removed.
     wire btb_firm = d_valid && !id_mis && d_cond && id_taken && d_bhit && !d_bstr;
     wire btb_keep = d_cond && d_bhit && d_bstr;
-    wire btb_we = !rst && adv && !id_wait && (id_mis || btb_firm);
-    wire [BTB_W-1:0] btb_wd = {id_taken | (id_mis & btb_keep), id_ret, d_pc[2 + BTB_BITS +: BTB_TAGW],
+    wire btb_we = !rst && adv && !id_wait && ((id_mis && (id_taken || d_bhit)) || btb_firm);
+    wire [BTB_W-1:0] btb_wd = {id_taken | (id_mis & btb_keep), id_ret, d_pc[2], d_pc[3 + BTB_BITS +: BTB_TAGW],
                                id_target[2 +: BTB_TGTW], !id_mis};
     always_ff @(posedge clk)
-        if (btb_we) btb[d_pc[2 +: BTB_BITS]] <= btb_wd;
+        if (btb_we) btb[d_pc[3 +: BTB_BITS]] <= btb_wd;
     always_ff @(posedge clk)
-        if (btb_we) bts[d_pc[2 +: BTS_BITS]] <= {d_pc[2 + BTS_BITS +: BTB_BITS - BTS_BITS], btb_wd};
+        if (btb_we) bts[d_pc[3 +: BTS_BITS]] <= {d_pc[3 + BTS_BITS +: BTB_BITS - BTS_BITS], btb_wd};
     // read for the PC that F1 holds next: ID's target when ID redirects fetch,
     // otherwise the next sequential/predicted PC. (After a redirect from EX the
-    // first fetch goes unpredicted: btb_ra will not match.)
-    wire                 btb_en = f1_go || id_mis;
-    wire [BTB_BITS-1:0]  btb_rx = id_mis ? id_npc[2 +: BTB_BITS] : f_npc[2 +: BTB_BITS];
+    // first fetch uses the small copy: btb_ra will not match.)
+    // (The enable leaves out whether fetch is being redirected this cycle: a
+    // read made then is for a PC that F1 will not hold, and is not used.)
+    wire                 btb_en = ((!f2_valid || (f2_ready && fq_cnt <= 3'd2 && !f2_short)) && (!i_ok || ibus_gnt)) || id_mis;
+    wire [BTB_BITS-1:0]  btb_rx = id_mis ? id_npc[3 +: BTB_BITS] : f_npc[3 +: BTB_BITS];
     always_ff @(posedge clk) if (btb_en) btb_m <= btb[btb_rx];
-    always_ff @(posedge clk) if (btb_en) begin btb_byp <= btb_we && d_pc[2 +: BTB_BITS] == btb_rx; btb_bd <= btb_wd; end
+    always_ff @(posedge clk) if (btb_en) begin btb_byp <= btb_we && d_pc[3 +: BTB_BITS] == btb_rx; btb_bd <= btb_wd; end
     always_ff @(posedge clk) if (rst) btb_ra <= '0; else if (btb_en) btb_ra <= btb_rx;
 
     logic                bu_valid, bu_agree;
@@ -496,12 +679,12 @@ module ppc_pipe #(
     // moves to EX; EX corrects that bit if the prediction was wrong (nothing
     // younger has shifted in by then).
     wire [BHT_HIST-1:0] ghist_n = (adv && !id_wait && d_cond) ? {ghist[BHT_HIST-2:0], id_taken} : ghist;
-    wire [BHT_BITS-1:0] f2_bidx = f2_pc[2 +: BHT_BITS] ^ {ghist_n, {(BHT_BITS-BHT_HIST){1'b0}}};
 
     // Register file write ports. If both write the same register the main
     // result wins.
     wire rf_main_we = !rst && w.valid && w.rf_we;
     wire rf_up_we   = !rst && w.valid && w.up_we && !(w.rf_we && w.rf_idx == {2'b0, w.up_idx});
+    wire rf2_we     = !rst && w2.valid && w2.rf_we;                // the youngest: wins over both
 
     // Early register file read (see the EX operand comment above).
     logic [6:0] dn_ra, dn_rb, dn_rs, dn_ms, mn_ra, mn_rb, mn_rs, mn_ms;
@@ -533,7 +716,8 @@ module ppc_pipe #(
     );
     // value the register file will hold for idx after this clock edge
     function automatic logic [31:0] rf_next(input logic [6:0] idx, input logic [31:0] cur);
-        if      (rf_main_we && w.rf_idx == idx)        rf_next = w.rf_val;
+        if      (rf2_we && {2'b0, w2.rf_idx} == idx)   rf_next = w2.rf_val;
+        else if (rf_main_we && w.rf_idx == idx)        rf_next = w.rf_val;
         else if (rf_up_we && {2'b0, w.up_idx} == idx)  rf_next = w.up_val;
         else                                           rf_next = cur;
     endfunction
@@ -541,12 +725,27 @@ module ppc_pipe #(
     // is free (else keeps its own), WB takes MEM's
     logic [6:0] wa_idx_w;
     assign wa_idx_w = wa_idx;
-    function automatic logic [3:0] fe_next(input logic [6:0] idx);
-        fe_next[3] = m_free ? (wa_idx_w == idx)      : (m.rf_idx == idx);
-        fe_next[2] = m_free ? ({2'b0, e_ra} == idx)  : ({2'b0, m.up_idx} == idx);
+    function automatic logic [5:0] fe_next(input logic [6:0] idx);
+        fe_next[5] = m_free ? ({2'b0, x_wr_idx} == idx) : ({2'b0, m2.rf_idx} == idx);
+        fe_next[4] = m_free ? (wa_idx_w == idx)         : (m.rf_idx == idx);
+        fe_next[3] = m_free ? ({2'b0, e_ra} == idx)     : ({2'b0, m.up_idx} == idx);
+        fe_next[2] = ({2'b0, m2.rf_idx} == idx);
         fe_next[1] = (m.rf_idx == idx);
         fe_next[0] = ({2'b0, m.up_idx} == idx);
     endfunction
+    // read indices of the second lane's instruction, should it move to the first lane
+    logic [6:0] xn_ra, xn_rb, xn_rs, xn_ms;
+    logic       xn_ruse_unused;
+    logic [5:0] xn_fp_unused;
+    ppc_ridx u_ridx_x (
+        .insn(e2_insn), .ms_active(1'b0), .ms_reg(7'd0),
+        .ra_idx(xn_ra), .rb_idx(xn_rb), .rs_idx(xn_rs), .ms_ridx(xn_ms), .ms_ruse(xn_ruse_unused),
+        .fp_aform(xn_fp_unused[0]), .fp_3op(xn_fp_unused[1]), .fp_2op(xn_fp_unused[2]),
+        .fp_1op(xn_fp_unused[3]), .fp_cmpi(xn_fp_unused[4]), .fp_arith(xn_fp_unused[5])
+    );
+    // second lane: always the three GPR fields
+    wire [6:0]  d2_ra7 = {2'b0, d2_insn[20:16]}, d2_rb7 = {2'b0, d2_insn[15:11]}, d2_rs7 = {2'b0, d2_insn[25:21]};
+    wire [6:0]  e2_ra7 = {2'b0, e2_insn[20:16]}, e2_rb7 = {2'b0, e2_insn[15:11]}, e2_rs7 = {2'b0, e2_insn[25:21]};
     wire [6:0]  rd_ra = e_rdy ? dn_ra : e_ra_idx;
     wire [6:0]  rd_rb = e_rdy ? dn_rb : e_rb_idx;
     wire [6:0]  rd_rs = e_rdy ? dn_rs : e_rs_idx;
@@ -561,19 +760,23 @@ module ppc_pipe #(
     wire [31:0] rp_m  = rf_next(mp_ms, rf_read(mp_ms));
     always_ff @(posedge clk) if (rf_main_we) gpr[w.rf_idx]    <= w.rf_val;
     always_ff @(posedge clk) if (rf_up_we)   gpr_up[w.up_idx] <= w.up_val;
+    always_ff @(posedge clk) if (rf2_we)     gpr2[w2.rf_idx]  <= w2.rf_val;
 
     always_ff @(posedge clk) begin
         if (rst) begin
             pc_f <= RESET_PC;
             f2_valid <= 0; f2_pend <= 0; f2_have <= 0; f2_kill <= 0; f2_imiss <= 0; f2_iflt <= 0;
-            f2_pc <= 0; f2_insn <= 0; f2_ifbits <= 0; f2_npc <= 0; d_npc <= 0;
+            f2_pc <= 0; f2_insn <= 0; f2_insn2 <= 0; f2_have2 <= 0; f2_two <= 0; f2_ifbits <= 0; f2_npc_a <= 0; f2_npc_b <= 0;
+            fq_cnt <= 0; for (int i = 0; i < 4; i++) fq[i] <= '0;
+            e2_valid <= 0; e2_pc <= 0; e2_insn <= 0; m2 <= '0; w2 <= '0; e_swap <= 0; solo <= 0; e_late <= 0; e_ptk <= 0; e_gh <= 0;
+            lb_valid <= 0; lb_bo4 <= 0; lb_bo3 <= 0; lb_ctr_ok <= 0; lb_ptk <= 0; lb_bias <= 0; lb_bi <= 0; lb_pc <= 0; lb_insn <= 0; lb_bidx <= 0; lb_gh <= 0;
+            pre2_a <= 0; pre2_b <= 0; pre2_s <= 0; fe2_a <= 0; fe2_b <= 0; fe2_s <= 0;
             e_bp_cond <= 0; e_bp_pred <= 0; e_bp_bias <= 0; bu_valid <= 0; bu_idx <= 0; bu_agree <= 0;
-            ghist <= 0; ras_sp <= 0; f2_bhit <= 0; f2_bstr <= 0; d_bhit <= 0; d_bstr <= 0; d_bht <= 2'b10; d_bidx <= 0; e_bidx <= 0;
-            d_valid <= 0; d_pc <= 0; d_insn <= 0; d_imiss <= 0; d_iflt <= 0; d_ifbits <= 0;
+            ghist <= 0; ras_sp <= 0; f2_bhit_a <= 0; f2_bhit_b <= 0; f2_bstr <= 0; e_bidx <= 0;
             e_valid <= 0; e_pc <= 0; e_insn <= 0; e_pred_pc <= 0;
             e_imiss <= 0; e_iflt <= 0; e_ifbits <= 0; e_nf_i <= 0; e_nf_d <= 0;
             e_ms_active <= 0; e_ms_reg <= 0;
-            m <= '0; w <= '0; gpr_in_up <= '0;
+            m <= '0; w <= '0; for (int i = 0; i < 32; i++) gpr_sel[i] <= 2'b00;
             e_ra_idx <= 0; e_rb_idx <= 0; e_rs_idx <= 0; e_ms_idx <= 0; e_rdy <= 1;
             pre_a <= 0; pre_b <= 0; pre_s <= 0; pre_m <= 0; fe_a <= 0; fe_b <= 0; fe_s <= 0; fe_m <= 0;
             cr <= 0; xer <= 0; lr <= 0; ctr <= 0; msr <= 0;
@@ -591,20 +794,23 @@ module ppc_pipe #(
             // ---- WB ----
             if (w.valid) begin
                 // (the two register file banks are written below)
-                if (w.rf_we && w.rf_idx[6:5] == 2'b00) gpr_in_up[w.rf_idx[4:0]] <= 1'b0;
-                if (rf_up_we) gpr_in_up[w.up_idx] <= 1'b1;
-                if (w.retire && !w.exc) instret <= instret + 64'd1;
+                if (w.rf_we && w.rf_idx[6:5] == 2'b00) gpr_sel[w.rf_idx[4:0]] <= 2'b00;
+                if (rf_up_we) gpr_sel[w.up_idx] <= 2'b01;
+                if (rf2_we)   gpr_sel[w2.rf_idx] <= 2'b10;
+                instret <= instret + ((w.retire && !w.exc) ? 64'd1 : 64'd0) + (w2.valid ? 64'd1 : 64'd0);
             end
 
             // ---- MEM -> WB ----
             w <= m;
             w.valid <= m.valid && m_done;
+            w2 <= m2;
+            w2.valid <= m2.valid && m_done;
             if (m.ld) w.rf_val <= m_ld_val;
 
             // ---- EX -> MEM ----
             if (m_free) begin
                 m.valid   <= ex_go;
-                m.pc      <= e_pc;       m.insn   <= e_insn;
+                m.pc      <= e_pc_x;     m.insn   <= sw_int ? e2_insn : e_insn;
                 m.rf_we   <= (wa_en | ld) & ~dsi;   m.ld <= ld & ~dsi;
                 m.rf_idx  <= wa_idx;     m.rf_val <= wa_val;
                 m.up_we   <= wb_en & ~dsi;  m.up_idx <= e_ra;    m.up_val <= wb_val;
@@ -612,10 +818,16 @@ module ppc_pipe #(
                 m.size    <= msize;      m.sext   <= ld_sext; m.brev    <= ld_brev;
                 m.mrg     <= ld_mrg;     m.pos    <= ld_pos;  m.acc     <= ld_acc;   m.fsize <= fsize;   m.s2d <= ld_s2d;
                 m.retire  <= retire;
-                m.cr  <= dsi ? cr  : cr_n;   m.xer <= dsi ? xer : xer_n;
+                m.cr  <= dsi ? (b_go ? cr_x : cr) : e_swap ? cr_c : cr_n;   m.xer <= dsi ? xer : xer_n;
                 m.lr  <= dsi ? lr  : lr_n;   m.ctr <= dsi ? ctr : ctr_n;
                 m.msr <= dsi ? ppc_pkg::exc_msr(msr) : msr_n;
                 m.exc <= exc | dsi;
+                m2.valid  <= b_go;
+                m2.pc     <= e2_pc;      m2.insn  <= e2_insn;
+                m2.rf_we  <= x_wr_en;    m2.rf_idx <= x_wr_idx;  m2.rf_val <= x_val;
+                m2.first  <= e_swap;
+                if (e_swap) begin m2.cr <= cr_x; m2.xer <= xer; m2.lr <= lr; m2.ctr <= ctr; m2.msr <= msr; end
+                else begin m2.cr <= cr_c; m2.xer <= xer_c; m2.lr <= lr_n; m2.ctr <= ctr_n; m2.msr <= msr_n; end
             end
 
             if (wk_done && wk_nf) begin
@@ -623,18 +835,20 @@ module ppc_pipe #(
             end
             if (ex_go) begin
                 e_nf_i <= 0; e_nf_d <= 0;
-                tb <= tb + 64'd1;
-                dec_r <= dec_n;
+                tb <= b_go ? tb_p2 : tb_p1;                   // one per step
+                dec_r <= b_go ? dec_n2 : dec_n;
                 if (int_ack_dec) dec_pend <= 0;
                 if (!dec_r[31] && dec_n[31]) dec_pend <= 1;
+                if (b_go && dec_r == 32'd1) dec_pend <= 1;     // expires on the second step
             end
             if (dsi) begin
+                if (b_go) cr <= cr_x;                         // the older instruction's, in swapped order
                 srr0 <= e_pc;
                 srr1 <= ppc_pkg::exc_srr1(msr);
                 msr  <= ppc_pkg::exc_msr(msr);
                 e_ms_active <= 0; e_ms_reg <= 0;
             end else if (ex_commit) begin
-                cr <= cr_n; xer <= xer_n; lr <= lr_n; ctr <= ctr_n; msr <= msr_n; fpscr <= fpscr_n;
+                cr <= cr_c; xer <= xer_c; lr <= lr_n; ctr <= ctr_n; msr <= msr_n; fpscr <= fpscr_n;
                 if (spr_we) case (spr_idx)
                     10'd26:  srr0 <= spr_val;
                     10'd27:  srr1 <= spr_val;
@@ -659,6 +873,9 @@ module ppc_pipe #(
                 pre_a <= rd_a; pre_b <= rd_b; pre_s <= rd_s; pre_m <= rd_m;
                 fe_a <= fe_next(e_ra_idx); fe_b <= fe_next(e_rb_idx); fe_s <= fe_next(e_rs_idx); fe_m <= fe_next(e_ms_idx);
                 e_rdy <= 1;
+            end else if (demote) begin                        // second lane's instruction comes over: read next cycle
+                e_ra_idx <= xn_ra; e_rb_idx <= xn_rb; e_rs_idx <= xn_rs; e_ms_idx <= xn_ms;
+                e_rdy <= 0;
             end else if (ms_cont && ms_reg_n == ms_reg_p) begin   // next step, as expected: already read
                 e_ra_idx <= mp_ra; e_rb_idx <= mp_rb; e_rs_idx <= mp_rs; e_ms_idx <= mp_ms;
                 pre_a <= rp_a; pre_b <= rp_b; pre_s <= rp_s; pre_m <= rp_m;
@@ -676,52 +893,80 @@ module ppc_pipe #(
                 fe_a <= fe_next(dn_ra); fe_b <= fe_next(dn_rb); fe_s <= fe_next(dn_rs); fe_m <= fe_next(dn_ms);
             end
             if (redirect || irefetch) e_rdy <= 1;
+            // second lane: read with the instruction moving from ID; follow WB while it waits
+            if (e_rdy && !hold) begin
+                pre2_a <= rf_next(d2_ra7, rf_read(d2_ra7)); pre2_b <= rf_next(d2_rb7, rf_read(d2_rb7));
+                pre2_s <= rf_next(d2_rs7, rf_read(d2_rs7));
+                fe2_a <= fe_next(d2_ra7); fe2_b <= fe_next(d2_rb7); fe2_s <= fe_next(d2_rs7);
+            end else begin
+                pre2_a <= rf_next(e2_ra7, pre2_a); pre2_b <= rf_next(e2_rb7, pre2_b); pre2_s <= rf_next(e2_rs7, pre2_s);
+                fe2_a <= fe_next(e2_ra7); fe2_b <= fe_next(e2_rb7); fe2_s <= fe_next(e2_rs7);
+            end
 
             // ---- branch counter update request (applied next cycle) ----
-            bu_valid <= ex_go && retire && !exc && !dsi && e_bp_cond;
+            bu_valid <= ex_go && retire && !exc && !dsi && e_bp_cond && !e_late;
             bu_idx   <= e_bidx;
             bu_agree <= ((e_bp_pred ^ (next_pc != e_pred_pc)) == e_bp_bias);   // actual direction vs the static rule
-            if (ex_go && retire && !exc && !dsi && e_bp_cond && next_pc != e_pred_pc) ghist[0] <= ~ghist[0];
+            if (ex_go && retire && !exc && !dsi && e_bp_cond && e_mis) ghist[0] <= ~ghist[0];
+
+            // ---- a branch that executed beside the compare it tests: checked now ----
+            lb_valid <= ex_go && retire && !exc && e_late;
+            lb_bo4 <= e_insn[25]; lb_bo3 <= e_insn[24]; lb_bi <= e_insn[20:16];
+            lb_ctr_ok <= e_insn[23] | ((ctr != 32'd1) ^ e_insn[22]);
+            lb_ptk <= e_ptk; lb_bias <= e_bp_bias; lb_pc <= e_pc; lb_insn <= e_insn; lb_bidx <= e_bidx; lb_gh <= e_gh;
+            if (lb_valid) begin
+                bu_valid <= 1; bu_idx <= lb_bidx; bu_agree <= (lb_taken == lb_bias);
+                if (late_mis) ghist <= {lb_gh[BHT_HIST-2:0], lb_taken};
+            end
+
+            if (swap_blk) solo <= 1;
+            else if (ex_go && retire) solo <= 0;
+            if (b_go && e_swap) e2_valid <= 0;                // committed; the younger one may have steps left
 
             // ---- front end ----
             if (f2_resp) begin
                 f2_pend <= 0;
                 if (f2_kill) f2_valid <= 0;
-                else begin f2_have <= 1; f2_insn <= ibus_rdata; end
+                else begin f2_have <= 1; f2_insn <= ibus_rdata; f2_insn2 <= ibus_rdata2; f2_have2 <= ibus_rvalid2; end
+            end
+            if (f2_take) begin
+                f2_valid <= 0;
+                if (f2_short) pc_f <= f2_pc + 32'd4;
             end
             if (kill_front) begin
                 if (f2_valid && f2_pend && !ibus_rvalid) f2_kill <= 1;    // response still to come
                 else f2_valid <= 0;
             end
+            // the queue: drop fq_pop entries from the front, append what F2 delivers
+            fq_cnt <= kill_front ? 3'd0 : adv ? fq_cnt_a : fq_cnt_s;
+            for (int i = 0; i < 4; i++) fq[i] <= adv ? fq_a[i] : fq_s[i];
             if (redirect || irefetch) begin
                 pc_f <= redirect ? redirect_pc : e_pc;
-                d_valid <= 0; e_valid <= 0;
+                e_valid <= 0; e2_valid <= 0;
+            end else if (demote) begin
+                // the second lane's instruction becomes the first lane's
+                e_pc <= e2_pc; e_insn <= e2_insn; e_pred_pc <= e2_pc + 32'd4;
+                e_imiss <= 0; e_iflt <= 0; e_bp_cond <= 0;
+                e2_valid <= 0;
             end else if (adv && id_wait) begin
-                e_valid <= 0;                                 // a bubble; the bctr stays in ID
+                e_valid <= 0; e2_valid <= 0;                  // a bubble; the bctr stays in ID
             end else if (adv) begin
                 ghist <= ghist_n;
                 if (d_valid && id_taken && id_ret) ras_sp <= ras_sp - 1'b1;
                 if (d_valid && id_call) begin ras[ras_sp + 1'b1] <= d_pc[31:2] + 30'd1; ras_sp <= ras_sp + 1'b1; end
-                e_bidx <= d_bidx;
+                e_bidx <= d_bidx; e_late <= swap_take && q_late; e_ptk <= id_taken; e_gh <= ghist;
                 e_valid <= d_valid; e_pc <= d_pc; e_insn <= d_insn;
                 e_imiss <= d_imiss; e_iflt <= d_iflt; e_ifbits <= d_ifbits;
                 e_pred_pc <= id_npc;
                 e_bp_cond <= d_cond; e_bp_pred <= d_bcpred; e_bp_bias <= d_bias;
-                if (id_mis) begin
-                    pc_f <= id_npc;
-                    d_valid <= 0;
-                end else if (f2_ready) begin
-                    d_valid <= 1; d_pc <= f2_pc; d_npc <= f2_npc; d_insn <= f2_insn_now;
-                    d_imiss <= f2_imiss; d_iflt <= f2_iflt; d_ifbits <= f2_ifbits;
-                    d_bht <= bht[f2_bidx]; d_bidx <= f2_bidx; d_bhit <= f2_bhit; d_bstr <= f2_bstr;
-                    f2_valid <= 0;
-                end else begin
-                    d_valid <= 0;
-                end
+                e2_valid <= two_take; e_swap <= swap_take; e2_pc <= d2_pc; e2_insn <= d2_insn;
+                if (id_mis) pc_f <= id_npc;
             end
             if (f1_go) begin
                 // a fetch that cannot be translated yet becomes a marker (no bus request)
-                f2_valid <= 1; f2_pc <= pc_f; f2_npc <= f_npc; f2_bhit <= btb_hit; f2_bstr <= btb_e[0]; f2_pend <= i_ok; f2_have <= 0; f2_kill <= 0;
+                f2_valid <= 1; f2_pc <= pc_f; f2_pend <= i_ok; f2_have <= 0; f2_kill <= 0;
+                f2_npc_a <= f_npc_a; f2_npc_b <= f_npc_b; f2_two <= f_two;
+                f2_bhit_a <= f_bhit_a; f2_bhit_b <= f_use1; f2_bstr <= btb_e[0];
                 f2_imiss <= i_miss; f2_iflt <= i_flt; f2_ifbits <= i_fbits;
                 pc_f <= f_npc;
             end
@@ -737,13 +982,19 @@ module ppc_pipe #(
     // ------------------------------------------------------------------
 `ifdef VERILATOR
     // the registered forwarding matches must equal the comparisons they replace
-    function automatic logic [3:0] fe_now(input logic [6:0] idx);
-        fe_now = {m.rf_idx == idx, {2'b0, m.up_idx} == idx, w.rf_idx == idx, {2'b0, w.up_idx} == idx};
+    function automatic logic [5:0] fe_now(input logic [6:0] idx);
+        fe_now = {{2'b0, m2.rf_idx} == idx, m.rf_idx == idx, {2'b0, m.up_idx} == idx,
+                  {2'b0, w2.rf_idx} == idx, w.rf_idx == idx, {2'b0, w.up_idx} == idx};
     endfunction
-    always_ff @(posedge clk)
+    always_ff @(posedge clk) begin
         if (!rst && e_valid && e_rdy &&
             (fe_a != fe_now(e_ra_idx) || fe_b != fe_now(e_rb_idx) || fe_s != fe_now(e_rs_idx) || fe_m != fe_now(e_ms_idx)))
             $fatal(1, "ppc_pipe: registered forwarding match is wrong at pc %h", e_pc);
+        if (!rst && e2_valid && e_rdy &&
+            (fe2_a != fe_now(e2_ra7) || fe2_b != fe_now(e2_rb7) || fe2_s != fe_now(e2_rs7)))
+            $fatal(1, "ppc_pipe: registered forwarding match (second lane) is wrong at pc %h", e2_pc);
+        if (!rst && e2_valid && !e_valid) $fatal(1, "ppc_pipe: second lane occupied without the first");
+    end
 
     typedef enum int {
         C_RETIRE, C_MS_STEP, C_MS_READ, C_LD_USE, C_WALK, C_MUL, C_DIV, C_FPU, C_D_RESP, C_D_GNT, C_EX_OTHER,
@@ -751,6 +1002,7 @@ module ppc_pipe #(
     } cause_t;
     longint unsigned cyc [C_N];
     longint unsigned n_misp_bc, n_misp_ind, n_exc, n_sync, n_taken, n_ld, n_st, n_br, n_mul, n_div, n_fp, n_ms_insn, n_icbi;
+    longint unsigned n_pair, n_demote;
     int bub;            // why the front end was last emptied (a C_E_* value, 0 = no reason pending)
     logic bub_used;
     cause_t why;
@@ -784,14 +1036,17 @@ module ppc_pipe #(
             for (int i = 0; i < C_N; i++) cyc[i] <= 0;
             n_misp_bc <= 0; n_misp_ind <= 0; n_exc <= 0; n_sync <= 0; n_taken <= 0;
             n_ld <= 0; n_st <= 0; n_br <= 0; n_mul <= 0; n_div <= 0; n_fp <= 0; n_ms_insn <= 0; n_icbi <= 0;
-            bub <= 0; bub_used <= 0;
+            bub <= 0; bub_used <= 0; n_pair <= 0; n_demote <= 0;
         end else begin
             cyc[why] <= cyc[why] + 1;
+            if (b_go) n_pair <= n_pair + 1;
+            if (demote) n_demote <= n_demote + 1;
             if (!e_valid && bub != 0) bub_used <= 1;
             if (e_valid && bub_used) begin bub <= 0; bub_used <= 0; end
             if (redirect) begin
                 bub_used <= 0;
-                if (dsi || exc)    begin bub <= C_E_EXC;  n_exc  <= n_exc + 1; end
+                if (late_mis)      begin bub <= C_E_MISP; n_misp_bc <= n_misp_bc + 1; end
+                else if (dsi || exc) begin bub <= C_E_EXC;  n_exc  <= n_exc + 1; end
                 else if (ctx_sync) begin bub <= C_E_SYNC; n_sync <= n_sync + 1; end
                 else begin
                     bub <= C_E_MISP;
@@ -818,14 +1073,32 @@ module ppc_pipe #(
     string brname;
     initial begin brf = 0; if ($value$plusargs("brtrace=%s", brname)) brf = $fopen(brname, "w"); end
     always_ff @(posedge clk) if (!rst && brf != 0) begin
-        if (ex_go && retire && !exc && !dsi && st_is_br) $fwrite(brf, "%h %h %h %h\n", e_pc, e_insn, next_pc, e_pred_pc);
+        if (ex_go && retire && !exc && !dsi && st_is_br && !e_late) $fwrite(brf, "%h %h %h %h\n", e_pc, e_insn, next_pc, e_pred_pc);
+        if (lb_valid) $fwrite(brf, "%h %h %h %h\n", lb_pc, lb_insn, lb_dest, late_mis ? ~lb_dest : lb_dest);
         if (!redirect && !irefetch && adv && id_mis) $fwrite(brf, "R %h %h\n", d_pc, d_insn);
     end
 
+    // why an instruction left ID alone
+    longint unsigned np_alone, np_nosecond, np_marker, np_wait, np_cannot, n_swap;
+    always_ff @(posedge clk) if (rst) begin
+        np_alone <= 0; np_nosecond <= 0; np_marker <= 0; np_wait <= 0; np_cannot <= 0; n_swap <= 0;
+    end else begin
+        if (b_go && e_swap) n_swap <= n_swap + 1;
+        if (adv && !id_wait && d_valid && !two_take) begin
+            np_alone <= np_alone + 1;
+            if (!d2_valid) np_nosecond <= np_nosecond + 1;
+            else if (!q_clean) np_marker <= np_marker + 1;
+            else if (q_pair) np_wait <= np_wait + 1;
+            else np_cannot <= np_cannot + 1;
+        end
+    end
+    final if ($test$plusargs("pipestats"))
+        $display("pipestats: %0d pairs in swapped order; left ID alone %0d: no second insn in queue %0d, fetch marker or solo %0d, pairable but fetch redirected %0d, not pairable %0d",
+                 n_swap, np_alone, np_nosecond, np_marker, np_wait, np_cannot);
     final if ($test$plusargs("pipestats")) begin
         longint unsigned tot;
         string names [C_N];
-        names[C_RETIRE] = "retire (one per instruction)";  names[C_MS_STEP] = "extra step of multi-step insn";
+        names[C_RETIRE] = "retire (one or two instructions)";  names[C_MS_STEP] = "extra step of multi-step insn";
         names[C_MS_READ] = "register read for a later step"; names[C_LD_USE] = "load-use stall";
         names[C_WALK] = "page table walk (EX waiting)";     names[C_MUL] = "integer multiply";
         names[C_DIV] = "integer divide";                     names[C_FPU] = "FPU";
@@ -837,10 +1110,11 @@ module ppc_pipe #(
         names[C_E_WALK] = "EX empty: page table walk";       names[C_E_OTHER] = "EX empty: other";
         tot = 0;
         for (int i = 0; i < C_N; i++) tot += cyc[i];
-        $display("pipestats: %0d cycles, %0d instructions", tot, cyc[C_RETIRE]);
+        $display("pipestats: %0d cycles, %0d instructions (%0d as the second of a pair, %0d moved to the first lane)",
+                 tot, cyc[C_RETIRE] + n_pair, n_pair, n_demote);
         for (int i = 0; i < C_N; i++)
             $display("pipestats: %6.2f%%  %6.3f cyc/insn  %12d  %s", 100.0 * real'(cyc[i]) / real'(tot),
-                     real'(cyc[i]) / real'(cyc[C_RETIRE]), cyc[i], names[i]);
+                     real'(cyc[i]) / real'(cyc[C_RETIRE] + n_pair), cyc[i], names[i]);
         $display("pipestats: events: mispredict bc=%0d other=%0d  exceptions=%0d  ctx-sync=%0d (icbi=%0d)  ID-redirects=%0d",
                  n_misp_bc, n_misp_ind, n_exc, n_sync, n_icbi, n_taken);
         $display("pipestats: retired: loads=%0d stores=%0d branches=%0d mul=%0d div=%0d fp=%0d multi-step=%0d",

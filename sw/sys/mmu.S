@@ -53,3 +53,32 @@ user_sc_ret:
     blr
 
     .section .note.GNU-stack,"",@progbits
+
+    .text
+# A compare directly followed by a load that faults. The pipeline can execute
+# the two in one cycle; the compare's result must survive the fault. Two
+# copies, at both alignments within a fetch pair. The DSI handler skips the
+# load. unsigned cmp_fault(unsigned *a, unsigned x)
+    .globl cmp_fault, cmp_fault_insn, cmp_fault2, cmp_fault2_insn
+    .balign 8
+cmp_fault:
+    li    0, 0
+    mtcrf 0xFF, 0
+    addi  4, 4, 0                # (depends on nothing ahead, feeds the compare: the compare cannot pair backwards)
+    cmpwi 5, 4, 7
+cmp_fault_insn:
+    lwz   5, 0(3)
+    mfcr  3
+    blr
+    .balign 8
+    nop
+cmp_fault2:
+    li    0, 0
+    mtcrf 0xFF, 0
+    addi  4, 4, 0
+    cmplwi 2, 4, 9
+cmp_fault2_insn:
+    stw   5, 0(3)
+    mfcr  3
+    blr
+

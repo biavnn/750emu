@@ -286,6 +286,54 @@ isa_misc:
     add     r5, r5, r6
     SAVE    r5
 
+    # --- two neighbours writing the same register without the second
+    # reading it: the second one's value must be the one that stays. Each
+    # case at both alignments within a fetch pair; the instruction in front
+    # feeds the first of the two, so that one cannot pair backwards. ---
+    addi    r4, r1, -64
+    li      r9, 500
+    stw     r9, 0(r4)
+    li      r9, 7
+    .balign 8
+    addi    r9, r9, 1
+    addi    r5, r9, 100          # r5 = 108, dead
+    lwz     r5, 0(r4)            # r5 = 500
+    addi    r6, r5, 1
+    SAVE    r6
+    .balign 8
+    nop
+    addi    r9, r9, 1
+    addi    r5, r9, 100
+    lwz     r5, 0(r4)
+    addi    r6, r5, 2
+    SAVE    r6
+    .balign 8
+    addi    r9, r9, 1
+    ori     r5, r9, 0x700        # dead
+    mulli   r5, r9, 11           # r5 = 110
+    addi    r6, r5, 3
+    SAVE    r6
+    .balign 8
+    nop
+    addi    r9, r9, 1
+    xori    r6, r9, 0x55         # dead
+    mfcr    r6
+    addi    r6, r6, 4
+    SAVE    r6
+    .balign 8
+    addi    r9, r9, 1
+    addi    r4, r9, 3            # dead (and the base of the next one is r1)
+    addi    r4, r1, -64
+    lwz     r6, 0(r4)
+    SAVE    r6
+    .balign 8
+    nop
+    addi    r9, r9, 1
+    slwi    r7, r9, 2            # dead
+    lbz     r7, 3(r4)            # r7 = 0xF4 (low byte of 500)
+    addi    r6, r7, 5
+    SAVE    r6
+
     # --- CTR branches ---
     li      r3, 10
     mtctr   r3
@@ -301,7 +349,7 @@ isa_misc:
 2:  addi    r5, r5, 1
     cmpwi   r5, 3
     bdnzf   2, 2b                # stop when r5==3 or ctr hits 0
-    mfctr   r6
+    mfcr    r6
     add     r5, r5, r6
     SAVE    r5
     lis     r3, 9f@ha

@@ -45,7 +45,8 @@ module cache #(
     parameter int SETS = 1024,               // lines per way; 1024 x 32 bytes = 32 KiB per way
     parameter int WAYS = 1,
     parameter bit PREFETCH = 0,
-    parameter bit PAIR = 0
+    parameter bit PAIR = 0,
+    parameter bit PAIR_JITTER = 0            // simulation: withhold the second word at random
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -175,7 +176,9 @@ module cache #(
     wire   take     = c_req && c_gnt;
     assign c_rvalid = hit_rd || wr_done || (state == FWD_RSP && m_rvalid);
     assign c_rdata  = hit_rd ? ((rd_word & q_mask) >> q_sh) : m_rdata;
-    assign c_rvalid2 = PAIR && hit_rd && !q_addr[2];
+    logic [15:0] pj_lfsr;
+    always_ff @(posedge clk) if (rst) pj_lfsr <= 16'hACE1; else pj_lfsr <= {pj_lfsr[14:0], pj_lfsr[15] ^ pj_lfsr[13] ^ pj_lfsr[12] ^ pj_lfsr[10]};
+    assign c_rvalid2 = PAIR && hit_rd && !q_addr[2] && !(PAIR_JITTER && pj_lfsr[3] && pj_lfsr[7]);
     assign c_rdata2  = ram_odd[hit_way];
 
     assign m_req   = filling || (state == FWD_REQ) || wr_now || bg_req;

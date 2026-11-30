@@ -18,9 +18,9 @@ CFLAGS_BARE   := $(CFLAGS_COMMON) -ffreestanding -fno-builtin -msdata=none -G 0
 LDFLAGS_BARE  := -Wl,--build-id=none -nostdlib -nostartfiles -static -no-pie -T sw/common/link.ld
 CFLAGS_LINUX  := $(CFLAGS_COMMON) -static -no-pie
 
-RTL := rtl/ppc_pkg.sv rtl/ppc_fpu.sv rtl/ppc_div.sv rtl/ppc_mul.sv rtl/ppc_ridx.sv rtl/ppc_exec.sv rtl/ppc_mmu.sv rtl/ppc_core.sv rtl/ppc_pipe.sv rtl/cache.sv rtl/soc_top.sv
+RTL := rtl/ppc_pkg.sv rtl/ppc_fpu.sv rtl/ppc_div.sv rtl/ppc_mul.sv rtl/ppc_ridx.sv rtl/ppc_alu2.sv rtl/ppc_pair.sv rtl/ppc_exec.sv rtl/ppc_mmu.sv rtl/ppc_core.sv rtl/ppc_pipe.sv rtl/cache.sv rtl/soc_top.sv
 
-.PHONY: all sim tests test run clean randtest fprandtest linux-sim linux-test linux-jitter
+.PHONY: all sim tests test run clean randtest fprandtest linux-sim linux-test linux-jitter cachetest
 .SECONDARY:
 all: sim tests
 
@@ -122,6 +122,7 @@ test: all
 	@echo "== lockstep pipeline vs reference"; tools/lockstep.sh $(LS) $(BUILD)/sw $(TESTS)
 	@echo "== supervisor tests vs QEMU system (750 on 40p) + lockstep"; tools/systest.sh $(BUILD)/sys $(SYSTESTS)
 	@echo "== lockstep with random bus wait states"; tools/lockstep.sh $(LSJ) $(BUILD)/sw $(TESTS) && tools/lockstep.sh $(LSJ) $(BUILD)/sys $(SYSTESTS)
+	@echo "== cache alone, random reads"; $(MAKE) --no-print-directory cachetest
 
 clean:
 	rm -rf $(BUILD)
@@ -136,3 +137,14 @@ randtest: sim
 # Random floating-point tests: make fprandtest [SEED=1] [N=20] [LEN=1500]
 fprandtest: sim
 	GEN=tools/gen_fprand.py DRV=sw/rand/fprand.c TAG=fprand tools/randtest.sh $(SEED) $(N) $(LEN)
+
+# Stand-alone random test of the cache as a read-only cache with next-line
+# prefetch and two-word responses (a tiny cache, so lines are evicted constantly).
+CACHETB := $(BUILD)/cachetb/Vcache
+$(CACHETB): rtl/cache.sv sim/tb_cache.cpp
+	@mkdir -p $(dir $@)
+	verilator --cc --exe --build -j 0 -O3 -Wall -Wno-fatal --top-module cache -GSETS=8 -GWAYS=2 -GPREFETCH=1 -GPAIR=1 -GPAIR_JITTER=1 \
+	    -Mdir $(dir $@) -o Vcache $(abspath rtl/cache.sv sim/tb_cache.cpp) >$(dir $@)/verilator.log 2>&1 || (cat $(dir $@)/verilator.log; false)
+cachetest: $(CACHETB)
+	@for s in 1 2 3 4; do $(CACHETB) +seed=$$s +cycles=3000000 || exit 1; done
+

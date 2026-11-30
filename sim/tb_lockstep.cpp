@@ -67,7 +67,15 @@ int main(int argc, char **argv) {
     while (cyc < max_cycles && !mismatch) {
         top->clk = 0; top->eval();
         if (!ref_stop && top->ref_tr_valid) { Rec r = SAMPLE(ref); r.seq = nref++; qref.push_back(r); }
-        if (top->dut_tr_valid)              { Rec r = SAMPLE(dut); r.seq = ndut++; qdut.push_back(r); }
+        // Up to two steps retire per cycle; the second port's is a register
+        // result only, and may be the older or the younger of the two.
+        bool two = top->dut_tr2_valid, two_first = two && top->dut_tr2_first;
+        Rec r2{ top->dut_tr2_pc, top->dut_tr2_insn, (bool)top->dut_tr2_rf_we, top->dut_tr2_rf_idx, top->dut_tr2_rf_val,
+                false, 0, 0, top->dut_tr2_cr, top->dut_tr2_xer, top->dut_tr2_lr, top->dut_tr2_ctr, top->dut_tr2_msr, false,
+                false, 0, 0, 0, 0 };
+        if (two_first)          { r2.seq = ndut++; qdut.push_back(r2); }
+        if (top->dut_tr_valid)  { Rec r = SAMPLE(dut); r.seq = ndut++; qdut.push_back(r); }
+        if (two && !two_first)  { r2.seq = ndut++; qdut.push_back(r2); }
         top->clk = 1; top->eval();
         cyc++;
 
@@ -92,7 +100,11 @@ int main(int argc, char **argv) {
             qref.pop_front(); qdut.pop_front();
             matched++;
         }
-        if (dut_drain >= 0 && dut_drain-- == 0) break;
+        // The pipeline can finish ahead of the reference core (it retires two
+        // steps in some cycles): keep going until every step it retired has
+        // been compared.
+        if (dut_drain > 0) dut_drain--;
+        if (dut_drain == 0 && (qdut.empty() || ref_stop)) break;
     }
     fflush(stdout);
 
@@ -102,6 +114,10 @@ int main(int argc, char **argv) {
     else if (top->dut_bus_err) { fprintf(stderr, "BUS ERROR: %08x\n", top->dut_bus_err_addr); rc = 101; }
     else { fprintf(stderr, "TIMEOUT after %llu cycles\n", (unsigned long long)cyc); rc = 102; }
 
+    if (!mismatch && !qdut.empty() && !ref_stop && rc == 0) {
+        fprintf(stderr, "LOCKSTEP: %zu steps of the pipeline were never compared\n", qdut.size());
+        rc = 1;
+    }
     if (!mismatch && !qref.empty() && !ref_stop) {
         fprintf(stderr, "LOCKSTEP: reference still has %zu unmatched steps\n", qref.size());
     }
