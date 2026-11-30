@@ -38,7 +38,7 @@ module g3core_top #(
     logic        i_we_unused;
     logic [31:0] i_wdata_unused;
 
-    cache #(.SETS(ICACHE_SETS), .WAYS(ICACHE_WAYS)) u_icache (
+    cache #(.SETS(ICACHE_SETS), .WAYS(ICACHE_WAYS), .PREFETCH(1)) u_icache (
         .clk, .rst, .flush(icache_flush),
         .c_req(cibus_req), .c_gnt(cibus_gnt), .c_addr(cibus_addr), .c_size(2'd2), .c_we(1'b0),
         .c_wdata(32'd0), .c_rvalid(cibus_rvalid), .c_rdata(cibus_rdata),

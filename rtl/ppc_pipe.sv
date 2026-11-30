@@ -162,33 +162,76 @@ module ppc_pipe #(
     // contents only cost cycles.
     //
     //   ID  decides the predicted next PC of the instruction in ID (id_npc).
-    //       b: taken. blr/bctr (unconditional): taken, to the current LR/CTR.
-    //       bc: a table of 2-bit counters indexed by PC says whether this
-    //       branch agrees with the static rule "backward taken, forward not"
-    //       (so an untrained entry gives the static prediction).
+    //       b: taken. blr/bctr: to the current LR/CTR. Conditional branches:
+    //       a table of 2-bit counters, indexed by PC xor the directions of the
+    //       last few conditional branches, says whether this branch agrees
+    //       with its static rule (bc: backward taken, forward not; conditional
+    //       blr: not taken), so an untrained entry gives the static prediction.
     //   F1  guesses the next fetch PC from a branch target buffer, so a branch
     //       that ID will predict taken to the same place costs no bubble. Each
     //       instruction carries the PC fetched after it (d_npc); if ID's
     //       prediction differs, ID redirects fetch and corrects the buffer.
-    localparam int BHT_BITS = 10;                 // 1024 counters
-    localparam int BTB_BITS = 9;                  // 512 targets
-    localparam int BTB_TAGW = 12;
+    //       Returns are marked in the buffer and take their target from a
+    //       small return-address stack that ID maintains (push on bl, pop on blr).
+    localparam int BHT_BITS = 12;                 // 4096 counters
+    localparam int BHT_HIST = 6;                  // conditional-branch directions mixed into the index
+    localparam int BTB_BITS = 12;                 // 4096 targets (block RAM)
+    localparam int BTB_TAGW = 8;
+    localparam int BTB_TGTW = 20;                 // target bits [21:2]; the rest come from the PC
+    localparam int BTB_W    = 3 + BTB_TAGW + BTB_TGTW;   // {valid, return, tag, target, strong}
+    localparam int RAS_BITS = 3;                  // 8 return addresses
     (* ram_style = "distributed" *) logic [1:0] bht [1 << BHT_BITS];
-    (* ram_style = "distributed" *) logic [BTB_TAGW + 30:0] btb [1 << BTB_BITS];   // {valid, tag, target[31:2]}
+    (* ram_style = "block" *)       logic [BTB_W-1:0] btb [1 << BTB_BITS];
     initial begin
         for (int i = 0; i < (1 << BHT_BITS); i++) bht[i] = 2'b10;   // weakly "agrees with the static rule"
         for (int i = 0; i < (1 << BTB_BITS); i++) btb[i] = '0;
     end
+    logic [29:0]         ras [1 << RAS_BITS];
+    logic [RAS_BITS-1:0] ras_sp;
+    wire  [31:0]         ras_top = {ras[ras_sp], 2'b00};
+    logic [BHT_HIST-1:0] ghist;
 
-    wire [BTB_TAGW + 30:0] btb_rd  = btb[pc_f[2 +: BTB_BITS]];
-    wire                   btb_hit = btb_rd[BTB_TAGW + 30] && btb_rd[30 +: BTB_TAGW] == pc_f[2 + BTB_BITS +: BTB_TAGW];
-    wire [31:0]            f_npc   = btb_hit ? {btb_rd[29:0], 2'b00} : pc_f + 32'd4;
+    // The target buffer is block RAM, so it is read a cycle ahead, for the PC
+    // that F1 is about to hold; btb_ra records which entry btb_q is, and the
+    // entry is used only if that is the entry of the PC actually in F1.
+    logic [BTB_W-1:0]    btb_m, btb_bd;           // RAM output; entry written in the cycle of the read
+    logic                btb_byp;
+    wire  [BTB_W-1:0]    btb_q = btb_byp ? btb_bd : btb_m;
+    logic [BTB_BITS-1:0] btb_ra;
+    wire        btb_cur = btb_ra == pc_f[2 +: BTB_BITS];
+    // After a redirect from EX there was no time to read the block RAM for the
+    // new PC, so a small copy of the most recent entries (LUT RAM, read in
+    // the same cycle) stands in for that one fetch.
+    localparam int BTS_BITS = 6;
+    (* ram_style = "distributed" *) logic [BTB_W + BTB_BITS - BTS_BITS - 1:0] bts [1 << BTS_BITS];
+    initial for (int i = 0; i < (1 << BTS_BITS); i++) bts[i] = '0;
+    wire [BTB_W + BTB_BITS - BTS_BITS - 1:0] bts_q = bts[pc_f[2 +: BTS_BITS]];
+    wire        bts_ok  = bts_q[BTB_W +: BTB_BITS - BTS_BITS] == pc_f[2 + BTS_BITS +: BTB_BITS - BTS_BITS];
+    wire [BTB_W-1:0] btb_e = btb_cur ? btb_q : bts_q[BTB_W-1:0];
+    wire        btb_hit = btb_e[BTB_W-1] && (btb_cur || bts_ok) &&
+                          btb_e[BTB_TGTW + 1 +: BTB_TAGW] == pc_f[2 + BTB_BITS +: BTB_TAGW];
+    wire [31:0] f_npc   = !btb_hit ? pc_f + 32'd4 : btb_e[BTB_W-2] ? ras_top
+                                   : {pc_f[31:BTB_TGTW+2], btb_e[BTB_TGTW:1], 2'b00};
 
-    wire [1:0]  d_bht   = bht[d_pc[2 +: BHT_BITS]];
-    wire        d_bias  = d_insn[15];                                  // backward
+    logic                f2_bhit, f2_bstr, d_bhit, d_bstr;   // target buffer entry used for this fetch
+    logic [1:0]          d_bht;                   // counter read for the instruction in ID
+    logic [BHT_BITS-1:0] d_bidx, e_bidx;          //   and where it came from
+    wire        d_is_lr  = (d_opcd == 6'd19) && (d_insn[10:1] == 10'd16);
+    wire        d_is_ctr = (d_opcd == 6'd19) && (d_insn[10:1] == 10'd528);
     wire        d_always = d_bo[4] & d_bo[2];
-    wire        d_cond  = d_valid && (d_opcd == 6'd16) && !d_always;
+    wire        d_bias  = (d_opcd == 6'd16) & d_insn[15];              // backward bc
+    wire        d_cond  = d_valid && (d_opcd == 6'd16 || d_is_lr) && !d_always;
     wire        d_bcpred = d_bht[1] ? d_bias : ~d_bias;
+    // Is the instruction in EX about to change LR or CTR? Then ID does not
+    // know the register's new value yet: a blr takes the return stack's
+    // guess, and a bctr waits in ID for one cycle (id_wait).
+    wire        e_is_mtspr = (e_insn[31:26] == 6'd31) && (e_insn[10:1] == 10'd467);
+    wire        e_is_br  = (e_insn[31:26] == 6'd16) || (e_insn[31:26] == 6'd18) ||
+                           (e_insn[31:26] == 6'd19 && (e_insn[10:1] == 10'd16 || e_insn[10:1] == 10'd528));
+    wire        e_wr_lr  = e_valid && ((e_is_br && e_insn[0]) || (e_is_mtspr && e_insn[20:11] == 10'h100));
+    wire        e_wr_ctr = e_valid && ((e_is_br && e_insn[31:26] != 6'd18 && !e_insn[23]) ||
+                                       (e_is_mtspr && e_insn[20:11] == 10'h120));
+    wire        id_wait  = d_valid && d_is_ctr && d_bo[4] && e_wr_ctr;
     logic        id_taken;
     logic [31:0] id_target;
     always_comb begin
@@ -198,16 +241,19 @@ module ppc_pipe #(
                          id_target = d_base + {{6{d_insn[25]}}, d_insn[25:2], 2'b00}; end
             6'd16: begin id_taken = d_always | d_bcpred;                   // always, or as the counter says
                          id_target = d_base + {{16{d_insn[15]}}, d_insn[15:2], 2'b00}; end
-            6'd19: if (d_insn[10:1] == 10'd16 && d_bo[4] && d_bo[2]) begin  // blr (unconditional)
-                         id_taken = 1'b1; id_target = {lr[31:2], 2'b00}; end
-                   else if (d_insn[10:1] == 10'd528 && d_bo[4]) begin       // bctr (unconditional)
+            6'd19: if (d_is_lr) begin                                       // blr, conditional or not
+                         id_taken = d_always | d_bcpred;
+                         id_target = e_wr_lr ? ras_top : {lr[31:2], 2'b00}; end
+                   else if (d_is_ctr && d_bo[4]) begin                      // bctr (unconditional)
                          id_taken = 1'b1; id_target = {ctr[31:2], 2'b00}; end
             default: ;
         endcase
         if (!d_valid) id_taken = 1'b0;
     end
     wire [31:0] id_npc = id_taken ? id_target : d_pc + 32'd4;
-    wire        id_mis = d_valid && (d_npc != id_npc);                 // fetch went somewhere else
+    wire        id_mis = d_valid && !id_wait && (d_npc != id_npc);     // fetch went somewhere else
+    wire        id_ret  = d_is_lr && !d_insn[0];                       // a return: pops the stack
+    wire        id_call = (d_opcd == 6'd18 || d_is_ctr || d_is_lr) && d_insn[0];   // bl, bctrl, blrl
 
     // ------------------------------------------------------------------
     // EX: operand fetch with forwarding
@@ -373,7 +419,7 @@ module ppc_pipe #(
     wire kill_front = redirect || irefetch || (adv && id_mis);    // everything younger than ID/EX is wrong-path
     wire f2_resp    = f2_valid && f2_pend && ibus_rvalid;
     wire f2_ready   = f2_valid && !f2_kill && (!f2_pend || ibus_rvalid);
-    wire f2_take    = adv && !id_mis && f2_ready;                 // F2 moves to ID
+    wire f2_take    = adv && !id_wait && !id_mis && f2_ready;                // F2 moves to ID
     wire [31:0] f2_insn_now = (f2_imiss | f2_iflt) ? 32'd0 : f2_have ? f2_insn : ibus_rdata;
     wire f1_can     = !kill_front && (!f2_valid || f2_take);
     assign ibus_req  = f1_can && i_ok;
@@ -418,9 +464,26 @@ module ppc_pipe #(
     // Predictor updates. The target buffer follows ID: whenever ID has to
     // redirect fetch it records (or removes) the entry for that PC. The
     // counter of a conditional branch is updated the cycle after it executes.
-    wire btb_we = !rst && adv && id_mis;
+    // An entry has one bit of hysteresis for conditional branches: it becomes
+    // "strong" when ID agrees with it, and a strong entry survives one
+    // not-taken prediction (a loop's exit) instead of being removed.
+    wire btb_firm = d_valid && !id_mis && d_cond && id_taken && d_bhit && !d_bstr;
+    wire btb_keep = d_cond && d_bhit && d_bstr;
+    wire btb_we = !rst && adv && !id_wait && (id_mis || btb_firm);
+    wire [BTB_W-1:0] btb_wd = {id_taken | (id_mis & btb_keep), id_ret, d_pc[2 + BTB_BITS +: BTB_TAGW],
+                               id_target[2 +: BTB_TGTW], !id_mis};
     always_ff @(posedge clk)
-        if (btb_we) btb[d_pc[2 +: BTB_BITS]] <= {id_taken, d_pc[2 + BTB_BITS +: BTB_TAGW], id_target[31:2]};
+        if (btb_we) btb[d_pc[2 +: BTB_BITS]] <= btb_wd;
+    always_ff @(posedge clk)
+        if (btb_we) bts[d_pc[2 +: BTS_BITS]] <= {d_pc[2 + BTS_BITS +: BTB_BITS - BTS_BITS], btb_wd};
+    // read for the PC that F1 holds next: ID's target when ID redirects fetch,
+    // otherwise the next sequential/predicted PC. (After a redirect from EX the
+    // first fetch goes unpredicted: btb_ra will not match.)
+    wire                 btb_en = f1_go || id_mis;
+    wire [BTB_BITS-1:0]  btb_rx = id_mis ? id_npc[2 +: BTB_BITS] : f_npc[2 +: BTB_BITS];
+    always_ff @(posedge clk) if (btb_en) btb_m <= btb[btb_rx];
+    always_ff @(posedge clk) if (btb_en) begin btb_byp <= btb_we && d_pc[2 +: BTB_BITS] == btb_rx; btb_bd <= btb_wd; end
+    always_ff @(posedge clk) if (rst) btb_ra <= '0; else if (btb_en) btb_ra <= btb_rx;
 
     logic                bu_valid, bu_agree;
     logic [BHT_BITS-1:0] bu_idx;
@@ -428,6 +491,12 @@ module ppc_pipe #(
     wire  [1:0]          bu_new = bu_agree ? ((bu_old == 2'b11) ? 2'b11 : bu_old + 2'd1)
                                            : ((bu_old == 2'b00) ? 2'b00 : bu_old - 2'd1);
     always_ff @(posedge clk) if (bu_valid && !rst) bht[bu_idx] <= bu_new;
+
+    // Direction history: ID shifts in its prediction as a conditional branch
+    // moves to EX; EX corrects that bit if the prediction was wrong (nothing
+    // younger has shifted in by then).
+    wire [BHT_HIST-1:0] ghist_n = (adv && !id_wait && d_cond) ? {ghist[BHT_HIST-2:0], id_taken} : ghist;
+    wire [BHT_BITS-1:0] f2_bidx = f2_pc[2 +: BHT_BITS] ^ {ghist_n, {(BHT_BITS-BHT_HIST){1'b0}}};
 
     // Register file write ports. If both write the same register the main
     // result wins.
@@ -499,6 +568,7 @@ module ppc_pipe #(
             f2_valid <= 0; f2_pend <= 0; f2_have <= 0; f2_kill <= 0; f2_imiss <= 0; f2_iflt <= 0;
             f2_pc <= 0; f2_insn <= 0; f2_ifbits <= 0; f2_npc <= 0; d_npc <= 0;
             e_bp_cond <= 0; e_bp_pred <= 0; e_bp_bias <= 0; bu_valid <= 0; bu_idx <= 0; bu_agree <= 0;
+            ghist <= 0; ras_sp <= 0; f2_bhit <= 0; f2_bstr <= 0; d_bhit <= 0; d_bstr <= 0; d_bht <= 2'b10; d_bidx <= 0; e_bidx <= 0;
             d_valid <= 0; d_pc <= 0; d_insn <= 0; d_imiss <= 0; d_iflt <= 0; d_ifbits <= 0;
             e_valid <= 0; e_pc <= 0; e_insn <= 0; e_pred_pc <= 0;
             e_imiss <= 0; e_iflt <= 0; e_ifbits <= 0; e_nf_i <= 0; e_nf_d <= 0;
@@ -609,8 +679,9 @@ module ppc_pipe #(
 
             // ---- branch counter update request (applied next cycle) ----
             bu_valid <= ex_go && retire && !exc && !dsi && e_bp_cond;
-            bu_idx   <= e_pc[2 +: BHT_BITS];
+            bu_idx   <= e_bidx;
             bu_agree <= ((e_bp_pred ^ (next_pc != e_pred_pc)) == e_bp_bias);   // actual direction vs the static rule
+            if (ex_go && retire && !exc && !dsi && e_bp_cond && next_pc != e_pred_pc) ghist[0] <= ~ghist[0];
 
             // ---- front end ----
             if (f2_resp) begin
@@ -625,7 +696,13 @@ module ppc_pipe #(
             if (redirect || irefetch) begin
                 pc_f <= redirect ? redirect_pc : e_pc;
                 d_valid <= 0; e_valid <= 0;
+            end else if (adv && id_wait) begin
+                e_valid <= 0;                                 // a bubble; the bctr stays in ID
             end else if (adv) begin
+                ghist <= ghist_n;
+                if (d_valid && id_taken && id_ret) ras_sp <= ras_sp - 1'b1;
+                if (d_valid && id_call) begin ras[ras_sp + 1'b1] <= d_pc[31:2] + 30'd1; ras_sp <= ras_sp + 1'b1; end
+                e_bidx <= d_bidx;
                 e_valid <= d_valid; e_pc <= d_pc; e_insn <= d_insn;
                 e_imiss <= d_imiss; e_iflt <= d_iflt; e_ifbits <= d_ifbits;
                 e_pred_pc <= id_npc;
@@ -636,6 +713,7 @@ module ppc_pipe #(
                 end else if (f2_ready) begin
                     d_valid <= 1; d_pc <= f2_pc; d_npc <= f2_npc; d_insn <= f2_insn_now;
                     d_imiss <= f2_imiss; d_iflt <= f2_iflt; d_ifbits <= f2_ifbits;
+                    d_bht <= bht[f2_bidx]; d_bidx <= f2_bidx; d_bhit <= f2_bhit; d_bstr <= f2_bstr;
                     f2_valid <= 0;
                 end else begin
                     d_valid <= 0;
@@ -643,7 +721,7 @@ module ppc_pipe #(
             end
             if (f1_go) begin
                 // a fetch that cannot be translated yet becomes a marker (no bus request)
-                f2_valid <= 1; f2_pc <= pc_f; f2_npc <= f_npc; f2_pend <= i_ok; f2_have <= 0; f2_kill <= 0;
+                f2_valid <= 1; f2_pc <= pc_f; f2_npc <= f_npc; f2_bhit <= btb_hit; f2_bstr <= btb_e[0]; f2_pend <= i_ok; f2_have <= 0; f2_kill <= 0;
                 f2_imiss <= i_miss; f2_iflt <= i_flt; f2_ifbits <= i_fbits;
                 pc_f <= f_npc;
             end
@@ -732,6 +810,16 @@ module ppc_pipe #(
                 if (icbi) n_icbi <= n_icbi + 1;
             end
         end
+    end
+
+    // +brtrace=<file>: one line per retired branch (pc insn next_pc predicted_pc), and
+    // one per ID redirect ("R pc insn"), for sizing predictors offline
+    int brf;
+    string brname;
+    initial begin brf = 0; if ($value$plusargs("brtrace=%s", brname)) brf = $fopen(brname, "w"); end
+    always_ff @(posedge clk) if (!rst && brf != 0) begin
+        if (ex_go && retire && !exc && !dsi && st_is_br) $fwrite(brf, "%h %h %h %h\n", e_pc, e_insn, next_pc, e_pred_pc);
+        if (!redirect && !irefetch && adv && id_mis) $fwrite(brf, "R %h %h\n", d_pc, d_insn);
     end
 
     final if ($test$plusargs("pipestats")) begin

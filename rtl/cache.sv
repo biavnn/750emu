@@ -27,10 +27,25 @@
 // Replacement: a way that is not valid if there is one, otherwise the way a
 // per-set pointer names. The pointer is moved off a way whenever that way is
 // used (hit or filled), so with two ways it is least-recently-used.
+//
+// PREFETCH = 1 (read-only caches: the instruction cache) adds next-line
+// prefetch. After a miss on line L, and again the first time a prefetched
+// line is used, line L+1 is fetched in the background if it is in the same
+// 4 KiB page and not already cached, while the core carries on with hits.
+// Whether L+1 is cached is found by reading its tags through the normal read
+// port: during the miss's own fill, or in one cycle taken from the core when
+// a prefetched line is first used. Anything else that needs memory waits for
+// a background fetch to finish. Writes are not supported with PREFETCH.
+//
+// PAIR = 1 makes a read hit of the first word of an 8-byte pair also return
+// the word after it (c_rdata2, with c_rvalid2), for the pipeline's two-wide
+// fetch. The data array is then two arrays, even and odd words.
 
 module cache #(
     parameter int SETS = 1024,               // lines per way; 1024 x 32 bytes = 32 KiB per way
-    parameter int WAYS = 1
+    parameter int WAYS = 1,
+    parameter bit PREFETCH = 0,
+    parameter bit PAIR = 0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -43,6 +58,8 @@ module cache #(
     input  logic [31:0] c_wdata,
     output logic        c_rvalid,
     output logic [31:0] c_rdata,
+    output logic        c_rvalid2,
+    output logic [31:0] c_rdata2,
     output logic        m_req,
     input  logic        m_gnt,
     output logic [31:0] m_addr,
@@ -61,7 +78,7 @@ module cache #(
     (* ram_style = "distributed" *) logic [WW-1:0] vict [SETS];
     initial for (int i = 0; i < SETS; i++) vict[i] = '0;
 
-    typedef enum logic [2:0] { IDLE, LOOKUP, FILL_REQ, FILL_RSP, REREAD, FWD_REQ, FWD_RSP } state_t;
+    typedef enum logic [3:0] { IDLE, LOOKUP, FILL_REQ, FILL_RSP, REREAD, FWD_REQ, FWD_RSP, NLCHK, WAITBG } state_t;
     state_t state;
 
     // the request being served
@@ -73,13 +90,24 @@ module cache #(
     // register; a write that lands in the cycle of the read is supplied from
     // a separate bypass register instead.
     logic [31:0]     ram_word [WAYS];
+    logic [31:0]     ram_odd [WAYS];           // PAIR: the odd word of the pair read
     logic [31:0]     byp_word;
     logic            byp;
     logic [TAGW-1:0] rd_tag [WAYS];
     logic [WW-1:0]   fill_way;                // way being filled
     logic [2:0]      cnt;
     logic            fill_cancel;
-    logic [63:0]     n_hit, n_miss;
+    logic [63:0]     n_hit, n_miss, n_pf;
+
+    // next-line prefetch
+    typedef enum logic [1:0] { BG_INV, BG_REQ, BG_RSP, BG_DONE } bg_t;
+    logic            bg_act, bg_cancel;       // background fetch in progress
+    bg_t             bg_ph;
+    logic [26:0]     bg_line;                 //   line address (addr[31:5])
+    logic [2:0]      bg_cnt;
+    logic [WW-1:0]   bg_way;
+    logic            pf_valid, q_is_pf;       // last prefetched line, not used yet; the request is for it
+    logic [26:0]     pf_line;
 
     wire [IW-1:0]   q_idx  = q_addr[5 +: IW];
     wire [TAGW-1:0] q_tag  = q_addr[31 -: TAGW];
@@ -104,6 +132,34 @@ module cache #(
     wire  [31:0]     rd_word = byp ? byp_word : ram_word[hit_way];
     wire            hit_rd = (state == LOOKUP) && q_cacheable && hit && !q_we;
 
+    // The line after the one being served: is it cached, and if not, where would it go?
+    wire [26:0]     nl_line = q_addr[31:5] + 27'd1;
+    wire [IW-1:0]   nl_idx  = nl_line[0 +: IW];
+    wire [TAGW-1:0] nl_tag  = nl_line[26 -: TAGW];
+    wire            nl_ok   = PREFETCH && (q_addr[11:5] != 7'h7F) && (q_addr[31:28] != 4'hF);
+    logic           nl_hit, nl_inv_any;
+    logic [WW-1:0]  nl_inv_way;
+    always_comb begin
+        nl_hit = 1'b0; nl_inv_any = 1'b0; nl_inv_way = '0;
+        for (int w = WAYS - 1; w >= 0; w--) begin
+            if (valid[w][nl_idx] && rd_tag[w] == nl_tag) nl_hit = 1'b1;     // (rd_tag holds the tags of nl_idx when this is used)
+            if (!valid[w][nl_idx]) begin nl_inv_any = 1'b1; nl_inv_way = WW'(w); end
+        end
+    end
+    wire [WW-1:0]   nl_victim = nl_inv_any ? nl_inv_way : WW'(int'(vict[nl_idx]) % WAYS);
+    wire            pf_first  = PREFETCH && (state == LOOKUP) && q_is_pf;   // first use of the prefetched line
+    wire            nl_read   = PREFETCH && ((state == FILL_REQ) || pf_first);
+    wire [IW-1:0]   bg_idx    = bg_line[0 +: IW];
+    wire            bg_next   = bg_act && (bg_ph == BG_RSP) && m_rvalid && (bg_cnt != 3'd7);
+    wire            bg_req    = bg_act && ((bg_ph == BG_REQ) || bg_next);
+    wire            bg_word   = bg_act && (bg_ph == BG_RSP) && m_rvalid;
+    // A fill and a background fetch never overlap, so the valid bits are
+    // set and cleared through one address (they are flip-flops: every extra
+    // write address costs a decoder per bit).
+    wire            bg_on     = PREFETCH && bg_act;
+    wire [WW-1:0]   v_way     = bg_on ? bg_way : fill_way;
+    wire [IW-1:0]   v_idx     = bg_on ? bg_idx : q_idx;
+
     // big-endian byte lanes inside the cached word
     wire [2:0]  q_lane = 3'd4 - {1'b0, q_addr[1:0]} - q_nb;            // bytes to the right of the access
     wire [4:0]  q_sh   = {q_lane[1:0], 3'b000};
@@ -115,14 +171,17 @@ module cache #(
     wire fill_next = (state == FILL_RSP) && m_rvalid && (cnt != 3'd7);   // next word, back to back
     wire filling   = (state == FILL_REQ) || fill_next;
 
-    assign c_gnt    = (state == IDLE) || hit_rd || wr_done;
+    assign c_gnt    = (state == IDLE) || (state == NLCHK) || (hit_rd && !pf_first) || wr_done;
     wire   take     = c_req && c_gnt;
     assign c_rvalid = hit_rd || wr_done || (state == FWD_RSP && m_rvalid);
     assign c_rdata  = hit_rd ? ((rd_word & q_mask) >> q_sh) : m_rdata;
+    assign c_rvalid2 = PAIR && hit_rd && !q_addr[2];
+    assign c_rdata2  = ram_odd[hit_way];
 
-    assign m_req   = filling || (state == FWD_REQ) || wr_now;
-    assign m_addr  = filling ? {q_addr[31:5], fill_next ? cnt + 3'd1 : cnt, 2'b00} : q_addr;
-    assign m_size  = filling ? 2'd2 : q_size;
+    assign m_req   = filling || (state == FWD_REQ) || wr_now || bg_req;
+    assign m_addr  = bg_req  ? {bg_line, bg_next ? bg_cnt + 3'd1 : bg_cnt, 2'b00} :
+                     filling ? {q_addr[31:5], fill_next ? cnt + 3'd1 : cnt, 2'b00} : q_addr;
+    assign m_size  = (filling || bg_req) ? 2'd2 : q_size;
     assign m_we    = wr_now;
     assign m_wdata = q_wdata;
 
@@ -130,37 +189,56 @@ module cache #(
     // The arrays are read whenever a request could be accepted, whether or not
     // one arrives (if none does, what was read is never used): the enable then
     // depends only on this cache's state, not on the core's request.
-    wire             rd_en   = c_gnt || (state == REREAD);
-    // (no request can be accepted in REREAD, so the address need not depend on `take`)
-    wire [31:0]      rd_addr = (state == REREAD) ? q_addr : c_addr;
+    wire             rd_en   = c_gnt || (state == REREAD) || nl_read;
+    // (no request can be accepted in REREAD or during a next-line read, so the
+    // address need not depend on `take`)
+    wire [31:0]      rd_addr = (state == REREAD) ? q_addr : nl_read ? {nl_line, 5'd0} : c_addr;
     wire [IW-1:0]    rd_idx  = rd_addr[5 +: IW];
     wire [IW-1:0]    q_idx2  = IW'((q_addr + 32'd3) >> 5);              // line of the last byte
 
     // The data array's single write port: a write hit updates the word, a fill
     // writes the line one word per response.
     wire              dw_fill = (state == FILL_RSP) && m_rvalid;
-    wire              dw_en   = !rst && (dw_fill || (state == LOOKUP && q_we && q_cacheable && hit));
-    wire [IW+2:0]     dw_addr = dw_fill ? {q_idx, cnt} : {q_idx, q_addr[4:2]};
-    wire [31:0]       dw_data = dw_fill ? m_rdata : wr_word;
-    wire [WW-1:0]     dw_way  = dw_fill ? fill_way : hit_way;
-    wire              tag_we  = !rst && dw_fill && (cnt == 3'd7);     // the line's last word: record its tag
+    wire              dw_en   = !rst && (dw_fill || bg_word || (state == LOOKUP && q_we && q_cacheable && hit));
+    wire [IW+2:0]     dw_addr = bg_word ? {bg_idx, bg_cnt} : dw_fill ? {q_idx, cnt} : {q_idx, q_addr[4:2]};
+    wire [31:0]       dw_data = (dw_fill || bg_word) ? m_rdata : wr_word;
+    wire [WW-1:0]     dw_way  = bg_word ? bg_way : dw_fill ? fill_way : hit_way;
+    wire              bg_last = bg_word && (bg_cnt == 3'd7);
+    wire              tag_we  = !rst && ((dw_fill && (cnt == 3'd7)) || bg_last);   // the line's last word: record its tag
+    wire [WW-1:0]     tw_way  = bg_last ? bg_way : fill_way;
+    wire [IW-1:0]     tw_idx  = bg_last ? bg_idx : q_idx;
+    wire [TAGW-1:0]   tw_tag  = bg_last ? bg_line[26 -: TAGW] : q_tag;
 
     for (genvar g = 0; g < WAYS; g++) begin : g_way
-        logic [31:0]     data [SETS * 8];
         logic [TAGW-1:0] tags [SETS];
-        always_ff @(posedge clk) if (dw_en && dw_way == WW'(g)) data[dw_addr] <= dw_data;
-        always_ff @(posedge clk) if (tag_we && fill_way == WW'(g)) tags[q_idx] <= q_tag;
-        always_ff @(posedge clk) if (rd_en) begin
-            ram_word[g] <= data[{rd_idx, rd_addr[4:2]}];
-            rd_tag[g]   <= tags[rd_idx];
+        always_ff @(posedge clk) if (tag_we && tw_way == WW'(g)) tags[tw_idx] <= tw_tag;
+        always_ff @(posedge clk) if (rd_en) rd_tag[g] <= tags[rd_idx];
+        if (PAIR) begin : g_pair
+            logic [31:0] data_e [SETS * 4];
+            logic [31:0] data_o [SETS * 4];
+            logic [31:0] ram_e;
+            always_ff @(posedge clk) if (dw_en && dw_way == WW'(g) && !dw_addr[0]) data_e[dw_addr[IW+2:1]] <= dw_data;
+            always_ff @(posedge clk) if (dw_en && dw_way == WW'(g) &&  dw_addr[0]) data_o[dw_addr[IW+2:1]] <= dw_data;
+            always_ff @(posedge clk) if (rd_en) begin
+                ram_e      <= data_e[{rd_idx, rd_addr[4:3]}];
+                ram_odd[g] <= data_o[{rd_idx, rd_addr[4:3]}];
+            end
+            assign ram_word[g] = q_addr[2] ? ram_odd[g] : ram_e;
+        end else begin : g_single
+            logic [31:0] data [SETS * 8];
+            logic [31:0] ram_q;
+            always_ff @(posedge clk) if (dw_en && dw_way == WW'(g)) data[dw_addr] <= dw_data;
+            always_ff @(posedge clk) if (rd_en) ram_q <= data[{rd_idx, rd_addr[4:2]}];
+            assign ram_word[g] = ram_q;
+            assign ram_odd[g]  = 32'd0;
         end
     end
 
     // replacement pointer: move it off the way just used
     wire              use_hit = (state == LOOKUP) && q_cacheable && hit;
     wire              vict_we = !rst && (tag_we || use_hit);
-    wire [WW-1:0]     vict_wd = WW'((int'(tag_we ? fill_way : hit_way) + 1) % WAYS);
-    always_ff @(posedge clk) if (vict_we) vict[q_idx] <= vict_wd;
+    wire [WW-1:0]     vict_wd = WW'((int'(tag_we ? tw_way : hit_way) + 1) % WAYS);
+    always_ff @(posedge clk) if (vict_we) vict[tag_we ? tw_idx : q_idx] <= vict_wd;
 
     always_ff @(posedge clk) begin
         if (rd_en) byp <= 1'b0;
@@ -171,6 +249,8 @@ module cache #(
 
         if (rst) begin
             state <= IDLE; fill_cancel <= 1'b0; cnt <= 3'd0; fill_way <= '0;
+            bg_act <= 1'b0; bg_cancel <= 1'b0; bg_ph <= BG_INV; bg_cnt <= 3'd0; bg_way <= '0; bg_line <= '0;
+            pf_valid <= 1'b0; pf_line <= '0; q_is_pf <= 1'b0; n_pf <= 0;
             for (int w = 0; w < WAYS; w++) valid[w] <= '0;
             n_hit <= 0; n_miss <= 0;
         end else begin
@@ -178,6 +258,30 @@ module cache #(
                 for (int w = 0; w < WAYS; w++) valid[w] <= '0;
                 fill_cancel <= 1'b1;
             end
+
+            // background fetch of the next line, one word per response like a fill
+            if (bg_act) case (bg_ph)
+                // The way being replaced stops being valid before any of it is
+                // overwritten (the first word arrives two cycles from here at the earliest).
+                BG_INV: begin valid[v_way][v_idx] <= 1'b0; bg_ph <= BG_REQ; end
+                BG_REQ: if (m_gnt) bg_ph <= BG_RSP;
+                BG_RSP: if (m_rvalid) begin
+                    bg_cnt <= bg_cnt + 3'd1;
+                    if (bg_cnt == 3'd7) bg_ph <= BG_DONE;
+                    else if (!m_gnt) bg_ph <= BG_REQ;
+                end
+                // The line becomes valid a cycle after its tag is written, so a
+                // lookup whose tag read crossed that write still sees a miss
+                // (and then waits here and reads again).
+                default: begin
+                    bg_act <= 1'b0;
+                    if (!bg_cancel && !flush) begin
+                        valid[v_way][v_idx] <= 1'b1;
+                        pf_valid <= 1'b1; pf_line <= bg_line;
+                    end
+                end
+            endcase
+            if (flush) begin bg_cancel <= 1'b1; pf_valid <= 1'b0; end
 
             case (state)
                 IDLE: ;
@@ -189,22 +293,27 @@ module cache #(
                                 for (int w = 0; w < WAYS; w++) begin valid[w][q_idx] <= 1'b0; valid[w][q_idx2] <= 1'b0; end
                         end   // a write hit updates the array through dw_* above
                         if (m_gnt) state <= IDLE;           // unless another request is taken below
-                    end else if (!q_cacheable) begin
-                        state <= FWD_REQ;
-                    end else if (hit) begin
+                    end else if (q_cacheable && hit) begin
                         n_hit <= n_hit + 64'd1;
                         state <= IDLE;                      // unless another request is taken below
+                        if (pf_first) begin pf_valid <= 1'b0; state <= NLCHK; end
+                    end else if (bg_act) begin
+                        state <= WAITBG;                    // memory is busy with the background fetch
+                    end else if (!q_cacheable) begin
+                        state <= FWD_REQ;
                     end else begin
                         n_miss <= n_miss + 64'd1;
                         cnt <= 3'd0; fill_cancel <= 1'b0; fill_way <= victim;
                         state <= FILL_REQ;
                     end
                 end
+                NLCHK: state <= IDLE;                       // unless another request is taken below
+                WAITBG: if (!bg_act) state <= REREAD;
                 FILL_REQ: if (m_gnt) state <= FILL_RSP;
                 FILL_RSP: if (m_rvalid) begin
                     cnt <= cnt + 3'd1;              // the word is written through dw_* above
                     if (cnt == 3'd7) begin                      // (the tag is written through tag_we above)
-                        if (!fill_cancel && !flush) valid[fill_way][q_idx] <= 1'b1;
+                        if (!fill_cancel && !flush) valid[v_way][v_idx] <= 1'b1;
                         state <= REREAD;
                     end else if (!m_gnt) state <= FILL_REQ;  // next request already accepted otherwise
                 end
@@ -214,13 +323,28 @@ module cache #(
                 default: state <= IDLE;
             endcase
 
+            // Start a background fetch of the next line: as a miss's fill ends,
+            // or after the tag read made on first use of a prefetched line.
+            // rd_tag holds the next line's tags in both cases.
+            if (nl_ok && !nl_hit && !bg_act && !flush &&
+                ((state == FILL_RSP && m_rvalid && cnt == 3'd7) || state == NLCHK)) begin
+                bg_act <= 1'b1; bg_cancel <= 1'b0; bg_ph <= BG_INV; bg_cnt <= 3'd0;
+                bg_line <= nl_line; bg_way <= nl_victim;
+                n_pf <= n_pf + 64'd1;
+            end
+
             if (take) begin
                 q_addr <= c_addr; q_size <= c_size; q_we <= c_we; q_wdata <= c_wdata;
+                q_is_pf <= PREFETCH && pf_valid && (c_addr[31:5] == pf_line);
                 state <= LOOKUP;
             end
         end
     end
 
     final if ($test$plusargs("cachestats"))
-        $display("%m: %0d hits, %0d misses", n_hit, n_miss);
+        $display("%m: %0d hits, %0d misses, %0d lines prefetched", n_hit, n_miss, n_pf);
+`ifdef VERILATOR
+    always_ff @(posedge clk)
+        if (!rst && PREFETCH && c_req && c_we) $fatal(1, "cache: writes are not supported with PREFETCH");
+`endif
 endmodule
