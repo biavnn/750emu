@@ -102,7 +102,8 @@ build/linux/Vsoc_top +bin=../linux-build/out/linux-sim.bin +max_cycles=200000000
   flip-flops. `make cachetest` uses GENW=3 so wraps are frequent, and its
   memory changes at every flush so a line that survives one shows.
 - Early load values: `pk_addr` (ID) reads a second copy of the data cache
-  (`cache.sv`, PEEK=1, direct-mapped only) every cycle; in EX, `fast_ok`
+  (`cache.sv`, PEEK=1, direct-mapped only) every cycle, at a guessed
+  physical address (`g_page`, `g_rpn` from the data TLB in user mode); in EX, `fast_ok`
   says the word read last cycle is the load's value, and it then travels as
   `m.rf_val` with `m.fast` set so it can be forwarded from MEM. The load
   still makes its bus request and WB takes the bus's value; Verilator stops

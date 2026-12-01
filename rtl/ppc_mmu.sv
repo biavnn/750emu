@@ -32,6 +32,11 @@ module ppc_mmu #(
     output logic [31:0] d_pa,
     output logic        d_ok, d_miss, d_flt,
     output logic [31:0] d_fbits,          // DSISR reason bits (without the store bit)
+    // a guess at where g_ea translates to, for reading the data cache early:
+    // the page number in the data TLB entry g_ea selects, not checked against
+    // anything (the reader compares the real translation later)
+    input  logic [31:0] g_ea,
+    output logic [19:0] g_rpn,
     // page table walker
     input  logic        wk_start,
     input  logic        wk_instr,
@@ -170,6 +175,9 @@ module ppc_mmu #(
 
     assign itlb_rd = tlbe_t'(itlb[i_ea[12+TLB_BITS-1:12]]);
     assign dtlb_rd = tlbe_t'(dtlb[d_ea[12+TLB_BITS-1:12]]);
+    tlbe_t dtlb_g;
+    assign dtlb_g = tlbe_t'(dtlb[g_ea[12+TLB_BITS-1:12]]);
+    assign g_rpn  = dtlb_g.rpn;
 
     xl_t xi, xd;
     assign xi = xlate(i_ea, msr[5], msr[14], 1'b1, 1'b0, ibatu, ibatl, sr[i_ea[31:28]],

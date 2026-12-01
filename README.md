@@ -117,11 +117,12 @@ and can be forwarded. The load still makes its bus request and takes its
 architectural result from the response, so nothing about when EX completes
 depends on this, and the simulator stops if the two values ever differ. On
 the Linux boot 82% of loads get their value this way; most of the rest have
-a base register computed by the instruction just ahead. The read uses the
-effective address to pick the set, so it only finds the line when the low
-15 address bits are the same after translation (always in real mode and
-under BATs; one page in eight otherwise) until the data cache's ways are 4
-KiB.
+a base register computed by the instruction just ahead. The cache set is
+picked by physical address, which is not known in ID: in supervisor mode
+the effective address is used (right in real mode and under BATs), in user
+mode with translation on the page number in the data TLB entry the address
+selects. A wrong guess only means no early value. The store just ahead is
+compared by physical line, since two addresses can map to one word.
 `+brtrace=file` writes one line per retired branch, for sizing predictors
 offline.
 
@@ -441,11 +442,13 @@ mispredicted branch) and giving data translation its own stage.
 1. Rest of phase 4: data translation out of the EX cycle, a real-time time base,
    separate GPR and FPR register files, a wider data cache, per-line `icbi`,
    2-way TLBs; then synthesis and FPGA bring-up on an Artix-7 board with DDR3.
-2. Performance (see `+pipestats`): the extra steps of `lmw`/`stmw` are now
-   the largest single loss (8% of cycles), then load-use stalls (5%), which
-   are mostly loads whose base register comes from the instruction just
-   ahead, and data cache misses. A data cache with 4 KiB ways would let the
-   early read work for page-mapped user code. About half
+2. Performance (see `+pipestats`): 8% of cycles on the Linux boot are the
+   extra steps of `stmw` (667k) and `dcbz` (836k). Each is one store per
+   cycle, the same as separate store instructions, so nothing is wasted
+   there; doing better needs two stores per cycle (a 64-bit data path), which
+   would also let two loads or stores pair. Load-use stalls (5%) are mostly
+   loads whose base register comes from the instruction just ahead, and data
+   cache misses. About half
    the instructions that leave ID alone do so because the next one is not
    pairable (two loads or stores, or a dependency), and a quarter because
    fetch has not delivered a second one. A store buffer once memory is slow.
