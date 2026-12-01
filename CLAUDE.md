@@ -94,9 +94,17 @@ build/linux/Vsoc_top +bin=../linux-build/out/linux-sim.bin +max_cycles=200000000
   of the two steps is older); the lockstep testbench merges them. The
   register file has a third bank (`gpr2`) for the second lane's result.
 - `cache.sv` with PREFETCH=1 fetches the next line in the background and is
-  read-only (no writes); the valid bits are flip-flops written through one
-  address (`v_way`/`v_idx`), because every extra write address costs a
-  decoder per bit.
+  read-only (no writes). Its valid bits are in the tag RAM as {valid, flush
+  generation}: a line is valid if its generation equals `cur_gen`, a flush
+  increments `cur_gen`, and a wrap or reset sweeps the tags (`sw_*`) while
+  the cache accepts nothing. They are read with the tags, so they are as of
+  the request's acceptance, not live. A cache that takes writes still uses
+  flip-flops. `make cachetest` uses GENW=3 so wraps are frequent, and its
+  memory changes at every flush so a line that survives one shows.
+- The fetch request (`ibus_req`) does not depend on `redirect`. A request
+  sent in a cycle EX redirects fetch is tracked in F2 as a killed fetch; F1
+  may send again in the cycle a killed fetch's response arrives (`f2_dead`).
+  Keep `redirect` out of anything that reaches the instruction bus.
 - Forwarding in EX uses registered match bits (`fe_*`) computed the cycle
   before from the values MEM, WB and the read indices are about to take. If
   you change when `m`, `w` or `e_*_idx` are loaded, change `fe_next` with it;
@@ -157,8 +165,8 @@ trapping FP exceptions, an interactive Linux console, the Mac OS 9 platform.
 Synthesis: `tools/vivado.sh` (Vivado 2026.2 in /opt/Xilinx, out-of-context
 place and route, about 30 min; `PART=`, `PERIOD_NS=`, `OUT=` override) and
 `tools/synth.sh` (Yosys, logic only). Results and what limits timing are in
-the README under "Synthesis results": 50.6 MHz on xc7a100tcsg324-1 with
-0.24 ns of slack, and results vary by more than that between runs, so re-run
+the README under "Synthesis results": 51.7 MHz on xc7a100tcsg324-1
+(PERIOD_NS=18.5; 49.9 MHz when asked for 20 ns), and results vary by more than that between runs, so re-run
 it after any change to ID, EX, the MMU, the caches or the FPU. Anything that
 depends on whether EX completes this cycle (`ex_go`, `adv`, `redirect`) must
 reach registers through as little logic as possible: see how the fetch queue

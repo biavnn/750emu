@@ -143,7 +143,7 @@ fprandtest: sim
 CACHETB := $(BUILD)/cachetb/Vcache
 $(CACHETB): rtl/cache.sv sim/tb_cache.cpp
 	@mkdir -p $(dir $@)
-	verilator --cc --exe --build -j 0 -O3 -Wall -Wno-fatal --top-module cache -GSETS=8 -GWAYS=2 -GPREFETCH=1 -GPAIR=1 -GPAIR_JITTER=1 \
+	verilator --cc --exe --build -j 0 -O3 -Wall -Wno-fatal --top-module cache -GSETS=8 -GWAYS=2 -GPREFETCH=1 -GPAIR=1 -GPAIR_JITTER=1 -GGENW=3 \
 	    -Mdir $(dir $@) -o Vcache $(abspath rtl/cache.sv sim/tb_cache.cpp) >$(dir $@)/verilator.log 2>&1 || (cat $(dir $@)/verilator.log; false)
 cachetest: $(CACHETB)
 	@for s in 1 2 3 4; do $(CACHETB) +seed=$$s +cycles=3000000 || exit 1; done

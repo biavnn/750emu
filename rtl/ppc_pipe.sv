@@ -552,10 +552,18 @@ module ppc_pipe #(
     // fetch goes back for the second.
     wire f2_short   = f2_two && !f2_mark && !f2_got2;
     wire f2_take    = f2_ready && (fq_cnt <= 3'd2);                  // F2 moves into the queue (or is dropped: kill_front)
-    wire f1_can     = !kill_front && (!f2_valid || (f2_take && !f2_short));
+    // The fetch request leaves without waiting to hear whether EX redirects
+    // fetch this cycle (that is known last of all, and the request still has
+    // to get through the cache). If EX does, the request has gone out for the
+    // wrong address: it is kept as a killed fetch, and the fetch from the new
+    // address goes out as its response arrives.
+    wire kill_early = irefetch || (!hold && id_mis);
+    wire f2_dead    = f2_valid && f2_kill && f2_pend && ibus_rvalid;     // a killed fetch's response: F2 is free
+    wire f1_can     = !kill_early && (!f2_valid || f2_dead || (f2_take && !f2_short));
     assign ibus_req  = f1_can && i_ok;
     assign ibus_addr = i_pa;
-    wire f1_go      = f1_can && (!i_ok || ibus_gnt);              // fetch issued, or marker created
+    wire f1_sent    = f1_can && (!i_ok || ibus_gnt);              // fetch issued, or marker created
+    wire f1_go      = f1_sent && !redirect;                       //   and wanted
 
     // queue: entries leave from the front (to EX) and arrive at the back (from F2)
     wire [2:0] fq_pop = !(d_valid && !id_wait) ? 3'd0 : two_take ? 3'd2 : 3'd1;   // if ID moves to EX (adv)
@@ -662,7 +670,7 @@ module ppc_pipe #(
     // first fetch uses the small copy: btb_ra will not match.)
     // (The enable leaves out whether fetch is being redirected this cycle: a
     // read made then is for a PC that F1 will not hold, and is not used.)
-    wire                 btb_en = ((!f2_valid || (f2_ready && fq_cnt <= 3'd2 && !f2_short)) && (!i_ok || ibus_gnt)) || id_mis;
+    wire                 btb_en = ((!f2_valid || f2_dead || (f2_ready && fq_cnt <= 3'd2 && !f2_short)) && (!i_ok || ibus_gnt)) || id_mis;
     wire [BTB_BITS-1:0]  btb_rx = id_mis ? id_npc[3 +: BTB_BITS] : f_npc[3 +: BTB_BITS];
     always_ff @(posedge clk) if (btb_en) btb_m <= btb[btb_rx];
     always_ff @(posedge clk) if (btb_en) begin btb_byp <= btb_we && d_pc[3 +: BTB_BITS] == btb_rx; btb_bd <= btb_wd; end
@@ -961,6 +969,9 @@ module ppc_pipe #(
                 e_bp_cond <= d_cond; e_bp_pred <= d_bcpred; e_bp_bias <= d_bias;
                 e2_valid <= two_take; e_swap <= swap_take; e2_pc <= d2_pc; e2_insn <= d2_insn;
                 if (id_mis) pc_f <= id_npc;
+            end
+            if (f1_sent && redirect && i_ok) begin
+                f2_valid <= 1; f2_pend <= 1; f2_have <= 0; f2_kill <= 1;   // issued for the wrong path
             end
             if (f1_go) begin
                 // a fetch that cannot be translated yet becomes a marker (no bus request)
