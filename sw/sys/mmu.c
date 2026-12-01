@@ -9,6 +9,9 @@ unsigned peekb(unsigned char *a);
 void stmw_cross(unsigned *a);
 unsigned run_user(void *fn, unsigned arg);
 extern char peek_insn[], poke_insn[], peekb_insn[], stmw_insn[];
+unsigned cmp_fault(unsigned *a, unsigned x);
+unsigned cmp_fault2(unsigned *a, unsigned x);
+extern char cmp_fault_insn[], cmp_fault2_insn[];
 
 #define SPR_GET(n)     ({ unsigned v_; __asm__ volatile("mfspr %0," #n : "=r"(v_)); v_; })
 #define SPR_SET(n, v)  __asm__ volatile("mtspr " #n ",%0; isync" : : "r"((unsigned)(v)))
@@ -37,6 +40,8 @@ static const char *where(unsigned a) {
     if (a == (unsigned)poke_insn) return "poke";
     if (a == (unsigned)peekb_insn) return "peekb";
     if (a == (unsigned)stmw_insn) return "stmw";
+    if (a == (unsigned)cmp_fault_insn) return "cmp_fault";
+    if (a == (unsigned)cmp_fault2_insn) return "cmp_fault2";
     return "?";
 }
 
@@ -107,6 +112,12 @@ int test_main(void) {
     tprintf("  pte1 loaded  %08x\n", pte[1]);
     poke((unsigned *)0x40001004, 0xCAFE0002);
     tprintf("  pte1 stored  %08x, physical word %08x\n", pte[1], ((unsigned *)P(0))[1]);
+    // a compare immediately before a faulting access keeps its result
+    for (unsigned x = 6; x <= 10; x += 2) {
+        unsigned c1 = cmp_fault((unsigned *)0x4F000000, x);
+        unsigned c2 = cmp_fault2((unsigned *)0x4F000000, x);
+        tprintf("  compare before a fault: x=%u cr=%08x %08x\n", x, c1, c2);
+    }
 
     tprintf("unmapped page:\n");
     peek((unsigned *)0x40005008);

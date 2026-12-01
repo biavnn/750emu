@@ -93,6 +93,11 @@ module ppc_mmu #(
         endcase
     endfunction
     wire [4:0] ms_slot = misc_slot(spr_idx);
+    // Register selects decoded from the SPR number ahead of the (late) write
+    // strobe, so the strobe is the last thing combined into each enable.
+    wire [15:0] misc_sel = ms_slot[4] ? (16'd1 << ms_slot[3:0]) : 16'd0;
+    wire        ibat_sel = (spr_idx[9:3] == 7'(528 >> 3));
+    wire        dbat_sel = (spr_idx[9:3] == 7'(536 >> 3));
 
     typedef struct packed {
         logic [23:0]     vsid;
@@ -102,7 +107,13 @@ module ppc_mmu #(
         logic            c;
     } tlbe_t;
 
-    tlbe_t        itlb [N], dtlb [N];
+    // TLB entry arrays: plain vectors, each written from its own clocked block
+    // with no reset, so they map onto distributed (LUT) RAM. Validity is kept
+    // in the separate itlb_v/dtlb_v flip-flops, which can be cleared at once.
+    (* ram_style = "distributed" *) logic [$bits(tlbe_t)-1:0] itlb [N];
+    (* ram_style = "distributed" *) logic [$bits(tlbe_t)-1:0] dtlb [N];
+    tlbe_t        itlb_rd, dtlb_rd, tlb_wd;
+    logic         itlb_we, dtlb_we;
     logic [N-1:0] itlb_v, dtlb_v;
 
     typedef struct packed {
@@ -157,11 +168,14 @@ module ppc_mmu #(
         return r;
     endfunction
 
+    assign itlb_rd = tlbe_t'(itlb[i_ea[12+TLB_BITS-1:12]]);
+    assign dtlb_rd = tlbe_t'(dtlb[d_ea[12+TLB_BITS-1:12]]);
+
     xl_t xi, xd;
     assign xi = xlate(i_ea, msr[5], msr[14], 1'b1, 1'b0, ibatu, ibatl, sr[i_ea[31:28]],
-                      itlb[i_ea[12+TLB_BITS-1:12]], itlb_v[i_ea[12+TLB_BITS-1:12]]);
+                      itlb_rd, itlb_v[i_ea[12+TLB_BITS-1:12]]);
     assign xd = xlate(d_ea, msr[4], msr[14], 1'b0, d_store, dbatu, dbatl, sr[d_ea[31:28]],
-                      dtlb[d_ea[12+TLB_BITS-1:12]], dtlb_v[d_ea[12+TLB_BITS-1:12]]);
+                      dtlb_rd, dtlb_v[d_ea[12+TLB_BITS-1:12]]);
     assign i_pa = xi.pa; assign i_ok = xi.ok; assign i_miss = xi.miss; assign i_flt = xi.flt;
     assign i_fbits = xi.fbits;
     assign d_pa = xd.pa; assign d_ok = xd.ok; assign d_miss = xd.miss; assign d_flt = xd.flt;
@@ -216,6 +230,15 @@ module ppc_mmu #(
     end
     assign sr_rdata = sr[sr_idx];
 
+    // TLB entry write (the walker's second response)
+    wire tlb_wr = !rst && (ws == W_RSP1) && wk_rvalid;
+    assign itlb_we = tlb_wr && w_instr;
+    assign dtlb_we = tlb_wr && !w_instr;
+    assign tlb_wd  = '{vsid: w_seg[23:0], tag: w_ea[27:12+TLB_BITS], rpn: wk_rdata[31:12], pp: wk_rdata[1:0],
+                       c: (!w_instr && w_allow) ? w_pte1n[7] : wk_rdata[7]};
+    always_ff @(posedge clk) if (itlb_we) itlb[w_ti] <= tlb_wd;
+    always_ff @(posedge clk) if (dtlb_we) dtlb[w_ti] <= tlb_wd;
+
     always_ff @(posedge clk) begin
         if (rst) begin
             for (int i = 0; i < 4; i++) begin
@@ -230,10 +253,16 @@ module ppc_mmu #(
                 10'd18: dsisr <= spr_wdata;
                 10'd19: dar   <= spr_wdata;
                 10'd25: begin sdr1 <= spr_wdata; itlb_v <= '0; dtlb_v <= '0; end
-                [10'd528:10'd535]: if (spr_idx[0]) ibatl[bn] <= spr_wdata; else ibatu[bn] <= spr_wdata;
-                [10'd536:10'd543]: if (spr_idx[0]) dbatl[bn] <= spr_wdata; else dbatu[bn] <= spr_wdata;
-                default: if (ms_slot[4]) misc[ms_slot[3:0]] <= spr_wdata;
+                default: ;      // BATs and the plain-storage registers: below
             endcase
+            for (int i = 0; i < 4; i++) begin
+                if (spr_we && ibat_sel && bn == 2'(i) && !spr_idx[0]) ibatu[i] <= spr_wdata;
+                if (spr_we && ibat_sel && bn == 2'(i) &&  spr_idx[0]) ibatl[i] <= spr_wdata;
+                if (spr_we && dbat_sel && bn == 2'(i) && !spr_idx[0]) dbatu[i] <= spr_wdata;
+                if (spr_we && dbat_sel && bn == 2'(i) &&  spr_idx[0]) dbatl[i] <= spr_wdata;
+            end
+            for (int i = 0; i < 16; i++)
+                if (spr_we && misc_sel[i]) misc[i] <= spr_wdata;
             if (sr_we) sr[sr_idx] <= sr_wdata;
             if (dsi_we) begin dsisr <= dsisr_in; dar <= dar_in; end
             if (tlbie) begin
@@ -256,15 +285,8 @@ module ppc_mmu #(
                 W_REQ1: if (wk_gnt) ws <= W_RSP1;
                 W_RSP1: if (wk_rvalid) begin
                     // cache the translation; Changed reflects what will be in memory
-                    if (w_instr) begin
-                        itlb[w_ti] <= '{vsid: w_seg[23:0], tag: w_ea[27:12+TLB_BITS], rpn: wk_rdata[31:12],
-                                        pp: wk_rdata[1:0], c: wk_rdata[7]};
-                        itlb_v[w_ti] <= 1'b1;
-                    end else begin
-                        dtlb[w_ti] <= '{vsid: w_seg[23:0], tag: w_ea[27:12+TLB_BITS], rpn: wk_rdata[31:12],
-                                        pp: wk_rdata[1:0], c: w_allow ? w_pte1n[7] : wk_rdata[7]};
-                        dtlb_v[w_ti] <= 1'b1;
-                    end
+                    if (w_instr) itlb_v[w_ti] <= 1'b1;
+                    else         dtlb_v[w_ti] <= 1'b1;   // the entry itself is written below
                     w_wd <= w_pte1n;
                     ws <= w_update ? W_WREQ : W_IDLE;
                 end

@@ -4,15 +4,20 @@
 // pulses `clear` (the execute unit does that at the end of the step). Every
 // result is computed exactly and rounded once, including fused multiply-add.
 //
-//   IDLE -> [MUL: 4 cycles, 53x17 per cycle] or [DIV: 30 cycles, 2 bits per cycle]
-//        -> A  operand classes, special cases, alignment of product and addend
-//        -> B  add / subtract
-//        -> C  normalise
-//        -> D  round and pack
+//   IDLE -> U   latch the operands; then unpack them and choose the path
+//        -> [MUL: 4 cycles, 53x17 per cycle] or [DIV: 30 cycles, 2 bits per cycle]
+//        -> A   operand classes, special cases
+//        -> A2  alignment of product and addend (only when two values are added)
+//        -> B   add / subtract
+//        -> C   normalise
+//        -> D   denormalise
+//        -> D2  round and pack
 //        -> DONE
 //
 // Results that need no datapath (NaN/infinity/zero cases, compares, fsel,
-// integer conversion) finish after stage A.
+// integer conversion) finish after stage A. The operands are registered on
+// the way in and every stage works from registers, so no stage's logic is
+// chained behind the caller's operand selection.
 //
 // Exceptions are reported as flags; the "disabled exception" result is always
 // produced (traps on enabled exceptions are not implemented).
@@ -23,10 +28,10 @@ module ppc_fpu (
     input  logic        req,
     input  logic        clear,
     output logic        done,
-    input  logic [3:0]  op,
-    input  logic        single,      // round to single precision (fadds, frsp, ...)
-    input  logic [1:0]  rn,          // 0 nearest-even, 1 toward zero, 2 toward +inf, 3 toward -inf
-    input  logic        ve,          // FPSCR[VE]
+    input  logic [3:0]  op_i,
+    input  logic        single_i,    // round to single precision (fadds, frsp, ...)
+    input  logic [1:0]  rn_i,        // 0 nearest-even, 1 toward zero, 2 toward +inf, 3 toward -inf
+    input  logic        ve_i,        // FPSCR[VE]
     input  logic [63:0] a, b, c,     // frA, frB, frC
     output logic [63:0] res,
     output logic [10:0] exc,         // {ox, ux, zx, xx, vxsnan, vxisi, vxidi, vxzdz, vximz, vxvc, vxcvi}
@@ -76,26 +81,32 @@ module ppc_fpu (
         else                          classify = x[63] ? 5'b01000 : 5'b00100;         // normal
     endfunction
 
-    // Each stage's logic is guarded by its state so that it costs nothing in
-    // simulation (and toggles nothing in hardware) while the unit is idle.
+    typedef enum logic [3:0] { S_IDLE, S_U, S_MUL, S_DIV, S_A, S_A2, S_B, S_C, S_D, S_D2, S_DONE } state_t;
+    state_t state;
+
+    // Registered operation and operands (S_IDLE) and the unpacked operands (S_U).
+    logic [3:0]  op;
+    logic        single, ve;
+    logic [1:0]  rn;
+    logic [63:0] op_a, op_b, op_c;
     fp_t fa, fb, fc;
-    always_comb begin
-        fa = '0; fb = '0; fc = '0;
-        if (req) begin fa = unpack(a); fb = unpack(b); fc = unpack(c); end
-    end
 
     wire is_madd  = (op == OP_MADD || op == OP_MSUB || op == OP_NMADD || op == OP_NMSUB);
     wire is_arith = (op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_DIV || is_madd || op == OP_RSP);
     wire sub_b    = (op == OP_SUB || op == OP_MSUB || op == OP_NMSUB);
     wire negate   = (op == OP_NMADD || op == OP_NMSUB);
 
-    // The iterative units are only started for finite, non-zero operands.
-    wire need_mul = (op == OP_MUL || is_madd) && !fa.nan && !fc.nan && !fa.inf && !fc.inf &&
-                    !fa.zero && !fc.zero && !(is_madd && fb.nan);
-    wire need_div = (op == OP_DIV) && !fa.nan && !fb.nan && !fa.inf && !fb.inf && !fa.zero && !fb.zero;
+    // The iterative units are only started for finite, non-zero operands
+    // (decided in S_U, from the operands as they are being unpacked).
+    fp_t ua, ub, uc;
+    always_comb begin
+        ua = '0; ub = '0; uc = '0;
+        if (state == S_U) begin ua = unpack(op_a); ub = unpack(op_b); uc = unpack(op_c); end
+    end
+    wire need_mul = (op == OP_MUL || is_madd) && !ua.nan && !uc.nan && !ua.inf && !uc.inf &&
+                    !ua.zero && !uc.zero && !(is_madd && ub.nan);
+    wire need_div = (op == OP_DIV) && !ua.nan && !ub.nan && !ua.inf && !ub.inf && !ua.zero && !ub.zero;
 
-    typedef enum logic [3:0] { S_IDLE, S_MUL, S_DIV, S_A, S_B, S_C, S_D, S_DONE } state_t;
-    state_t state;
 
     // ------------------------------------------------------------------
     // Iterative multiplier and divider
@@ -116,32 +127,32 @@ module ppc_fpu (
     wire  [53:0]  dr2   = db2 ? 54'(dv2 - {2'b0, fb.m}) : dv2[53:0];
 
     // ------------------------------------------------------------------
-    // Stage A: classes, special cases, alignment
+    // Stage A: classes, special cases
     // ------------------------------------------------------------------
     logic         a_fin;                   // result is final after this stage
     logic [63:0]  a_res;
     logic         a_fr, a_fi, a_setf;
     logic [4:0]   a_fprf;
     logic [3:0]   a_cmp;
-    logic         a_gen;                   // stage B adds Rp and Rb; otherwise R is given
-    logic [223:0] a_Rp, a_Rb, a_R;
+    logic         a_gen;                   // two values (Mp, Mb) to align and add; otherwise R is given
+    logic [223:0] a_R;
     logic         a_sp, a_sb, a_sr;
     int           a_Ebase;
     logic         vxsnan, vxisi, vxidi, vxzdz, vximz, vxvc, vxcvi, zx, a_xx;
 
-    logic         any_snan, spec, inv, sp, sb, pz, bz, inc, rb, st;
+    logic         any_snan, spec, inv, sp, sb, inc, rb, st;
     logic [63:0]  nan_res, ipk;
     logic [105:0] Mp;
     logic [52:0]  Mb;
-    int           Ep, Eb, d, sh, dsh;
+    int           Ep, Eb, dsh;
     logic [31:0]  imag;
 
     always_comb begin
         a_fin = 1'b0; a_res = 64'd0; a_fr = 1'b0; a_fi = 1'b0; a_setf = 1'b0; a_fprf = 5'd0; a_cmp = 4'd0;
-        a_gen = 1'b0; a_Rp = '0; a_Rb = '0; a_R = '0; a_sr = 1'b0; a_Ebase = 0;
+        a_gen = 1'b0; a_R = '0; a_sr = 1'b0; a_Ebase = 0;
         {vxsnan, vxisi, vxidi, vxzdz, vximz, vxvc, vxcvi, zx, a_xx} = '0;
-        spec = 1'b0; inv = 1'b0; pz = 1'b0; bz = 1'b0; inc = 1'b0; rb = 1'b0; st = 1'b0;
-        nan_res = DEF_NAN; ipk = '0; Mp = '0; Mb = '0; Ep = 0; Eb = 0; d = 0; sh = 0; dsh = 0; imag = '0;
+        spec = 1'b0; inv = 1'b0; inc = 1'b0; rb = 1'b0; st = 1'b0;
+        nan_res = DEF_NAN; ipk = '0; Mp = '0; Mb = '0; Ep = 0; Eb = 0; dsh = 0; imag = '0;
         any_snan = 1'b0; sp = 1'b0; sb = 1'b0;
 
         if (state == S_A) begin
@@ -149,19 +160,19 @@ module ppc_fpu (
         case (op)
             OP_ADD, OP_SUB, OP_DIV: begin
                 any_snan = fa.snan | fb.snan;
-                if (fa.nan | fb.nan) begin spec = 1; nan_res = fa.nan ? a : b; end
+                if (fa.nan | fb.nan) begin spec = 1; nan_res = fa.nan ? op_a : op_b; end
             end
             OP_MUL: begin
                 any_snan = fa.snan | fc.snan;
-                if (fa.nan | fc.nan) begin spec = 1; nan_res = fa.nan ? a : c; end
+                if (fa.nan | fc.nan) begin spec = 1; nan_res = fa.nan ? op_a : op_c; end
             end
             OP_MADD, OP_MSUB, OP_NMADD, OP_NMSUB: begin
                 any_snan = fa.snan | fb.snan | fc.snan;
-                if (fa.nan | fb.nan | fc.nan) begin spec = 1; nan_res = fa.nan ? a : fb.nan ? b : c; end
+                if (fa.nan | fb.nan | fc.nan) begin spec = 1; nan_res = fa.nan ? op_a : fb.nan ? op_b : op_c; end
             end
             OP_RSP, OP_CTIW, OP_CTIWZ: begin
                 any_snan = fb.snan;
-                if (fb.nan) begin spec = 1; nan_res = b; end
+                if (fb.nan) begin spec = 1; nan_res = op_b; end
             end
             default: ;
         endcase
@@ -210,7 +221,7 @@ module ppc_fpu (
                         end
                     end
                     OP_RSP: begin
-                        if (fb.inf || fb.zero) begin spec = 1; a_res = b; end
+                        if (fb.inf || fb.zero) begin spec = 1; a_res = op_b; end
                         else begin a_R = {171'd0, fb.m}; a_Ebase = int'(fb.e) - 52; a_sr = fb.s; end
                     end
                     default: begin   // fused multiply-add
@@ -227,22 +238,6 @@ module ppc_fpu (
                 endcase
                 if (inv) begin spec = 1; a_res = DEF_NAN; end
 
-                // place product and addend in a common 224-bit window
-                if (a_gen) begin
-                    pz = (Mp == 106'd0); bz = (Mb == 53'd0);
-                    d = Ep - Eb; sh = 56 - d;
-                    if (bz) begin a_Rp = {118'd0, Mp} << 56; a_Ebase = Ep - 56; end
-                    else if (pz) begin a_Rb = {171'd0, Mb}; a_Ebase = Eb; end
-                    else if (sh >= 167) begin
-                        a_Rp = 224'd1; a_Rb = {171'd0, Mb} << 166; a_Ebase = Eb - 166;   // product is only "sticky"
-                    end else if (sh >= 0) begin
-                        a_Rp = {118'd0, Mp} << 56; a_Rb = {171'd0, Mb} << sh; a_Ebase = Ep - 56;
-                    end else begin
-                        a_Rp = {118'd0, Mp} << 56; a_Ebase = Ep - 56;
-                        if (-sh >= 54) a_Rb = 224'd1;
-                        else a_Rb = {171'd0, Mb >> (-sh)} | {223'd0, |(Mb & ((53'd1 << (-sh)) - 53'd1))};
-                    end
-                end
                 if (negate && spec && !inv) a_res[63] = ~a_res[63];
             end
             a_fin  = spec;
@@ -300,17 +295,46 @@ module ppc_fpu (
                 vxsnan = fa.snan | fb.snan;
                 if (op == OP_CMPO) vxvc = vxsnan ? ~ve : 1'b1;
             end else if (fa.zero && fb.zero) a_cmp = 4'b0010;
-            else if (a == b) a_cmp = 4'b0010;
+            else if (op_a == op_b) a_cmp = 4'b0010;
             else if (fa.s != fb.s) a_cmp = fa.s ? 4'b1000 : 4'b0100;
-            else if ((a[62:0] < b[62:0]) ^ fa.s) a_cmp = 4'b1000;
+            else if ((op_a[62:0] < op_b[62:0]) ^ fa.s) a_cmp = 4'b1000;
             else a_cmp = 4'b0100;
         end
 
         // ---- select ----
         if (op == OP_SEL) begin
             a_fin = 1'b1;
-            a_res = (!fa.nan && (fa.zero || !fa.s)) ? c : b;
+            a_res = (!fa.nan && (fa.zero || !fa.s)) ? op_c : op_b;
         end
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // Stage A2: place product and addend in a common 224-bit window
+    // (registered inputs g_*)
+    // ------------------------------------------------------------------
+    logic [105:0] g_Mp;
+    logic [52:0]  g_Mb;
+    int           g_Ep, g_Eb;
+    logic [223:0] z_Rp, z_Rb;
+    int           z_Ebase, z_sh;
+    logic         z_pz, z_bz;
+    always_comb begin
+        z_Rp = '0; z_Rb = '0; z_Ebase = 0; z_sh = 0; z_pz = 1'b0; z_bz = 1'b0;
+        if (state == S_A2) begin
+            z_pz = (g_Mp == 106'd0); z_bz = (g_Mb == 53'd0);
+            z_sh = 56 - (g_Ep - g_Eb);
+            if (z_bz) begin z_Rp = {118'd0, g_Mp} << 56; z_Ebase = g_Ep - 56; end
+            else if (z_pz) begin z_Rb = {171'd0, g_Mb}; z_Ebase = g_Eb; end
+            else if (z_sh >= 167) begin
+                z_Rp = 224'd1; z_Rb = {171'd0, g_Mb} << 166; z_Ebase = g_Eb - 166;   // product is only "sticky"
+            end else if (z_sh >= 0) begin
+                z_Rp = {118'd0, g_Mp} << 56; z_Rb = {171'd0, g_Mb} << z_sh; z_Ebase = g_Ep - 56;
+            end else begin
+                z_Rp = {118'd0, g_Mp} << 56; z_Ebase = g_Ep - 56;
+                if (-z_sh >= 54) z_Rb = 224'd1;
+                else z_Rb = {171'd0, g_Mb >> (-z_sh)} | {223'd0, |(g_Mb & ((53'd1 << (-z_sh)) - 53'd1))};
+            end
         end
     end
 
@@ -351,26 +375,33 @@ module ppc_fpu (
     end
 
     // ------------------------------------------------------------------
-    // Stage D: round once to the target precision and pack
+    // Stage D: denormalise if the result is tiny; stage D2: round once to the
+    // target precision and pack
     // ------------------------------------------------------------------
-    logic [223:0] n_N, N2;
+    logic [223:0] n_N, N2, t_N2;
+    logic         t_tiny;
     int           n_e, base, tsh;
     logic         tiny, d_rb, d_st, d_inc, ovf, to_inf;
     logic [63:0]  pk64, d_res;
     logic         d_ox, d_ux, d_xx, d_fr, d_fi;
     always_comb begin
-        tiny = 1'b0; N2 = '0; tsh = 0; d_rb = 1'b0; d_st = 1'b0; d_inc = 1'b0; base = 0; pk64 = '0;
-        ovf = 1'b0; d_res = '0; to_inf = 1'b0; d_ox = 1'b0; d_ux = 1'b0; d_xx = 1'b0; d_fi = 1'b0; d_fr = 1'b0;
+        tiny = 1'b0; N2 = '0; tsh = 0;
         if (state == S_D) begin
-        tiny = single ? (n_e < -126) : (n_e < -1022);
-        N2 = n_N; tsh = 0;
-        if (tiny) begin
-            tsh = (single ? -126 : -1022) - n_e;
-            if (tsh > 60) tsh = 60;
-            N2 = (n_N >> tsh) | {223'd0, |(n_N & ((224'd1 << tsh) - 224'd1))};
+            tiny = single ? (n_e < -126) : (n_e < -1022);
+            N2 = n_N; tsh = 0;
+            if (tiny) begin
+                tsh = (single ? -126 : -1022) - n_e;
+                if (tsh > 60) tsh = 60;
+                N2 = (n_N >> tsh) | {223'd0, |(n_N & ~({224{1'b1}} << tsh))};
+            end
         end
-        if (single) begin d_rb = N2[199]; d_st = |N2[198:0]; d_inc = N2[200]; end
-        else        begin d_rb = N2[170]; d_st = |N2[169:0]; d_inc = N2[171]; end
+    end
+    always_comb begin
+        d_rb = 1'b0; d_st = 1'b0; d_inc = 1'b0; base = 0; pk64 = '0;
+        ovf = 1'b0; d_res = '0; to_inf = 1'b0; d_ox = 1'b0; d_ux = 1'b0; d_xx = 1'b0; d_fi = 1'b0; d_fr = 1'b0;
+        if (state == S_D2) begin
+        if (single) begin d_rb = t_N2[199]; d_st = |t_N2[198:0]; d_inc = t_N2[200]; end
+        else        begin d_rb = t_N2[170]; d_st = |t_N2[169:0]; d_inc = t_N2[171]; end
         case (rn)
             2'b00: d_inc = d_rb & (d_st | d_inc);
             2'b01: d_inc = 1'b0;
@@ -378,13 +409,13 @@ module ppc_fpu (
             default: d_inc = r_sr & (d_rb | d_st);
         endcase
         if (single) begin
-            base = tiny ? 0 : (n_e + 126);
-            pk64 = (64'(base) << 23) + {40'd0, N2[223:200]} + {63'd0, d_inc};
+            base = t_tiny ? 0 : (n_e + 126);
+            pk64 = (64'(base) << 23) + {40'd0, t_N2[223:200]} + {63'd0, d_inc};
             ovf = (pk64[63:23] >= 41'd255);
             d_res = ppc_pkg::sgl2dbl({r_sr, pk64[30:0]});
         end else begin
-            base = tiny ? 0 : (n_e + 1022);
-            pk64 = (64'(base) << 52) + {11'd0, N2[223:171]} + {63'd0, d_inc};
+            base = t_tiny ? 0 : (n_e + 1022);
+            pk64 = (64'(base) << 52) + {11'd0, t_N2[223:171]} + {63'd0, d_inc};
             ovf = (pk64[63:52] >= 12'd2047);
             d_res = {r_sr, pk64[62:0]};
         end
@@ -396,7 +427,7 @@ module ppc_fpu (
             else d_res = single ? {r_sr, 63'h47EF_FFFF_E000_0000} : {r_sr, 63'h7FEF_FFFF_FFFF_FFFF};
         end else begin
             d_xx = d_rb | d_st; d_fi = d_rb | d_st; d_fr = d_inc;
-            d_ux = tiny & (d_rb | d_st);
+            d_ux = t_tiny & (d_rb | d_st);
         end
         if (negate) d_res[63] = ~d_res[63];
         end
@@ -413,11 +444,16 @@ module ppc_fpu (
             state <= S_IDLE;
         end else case (state)
             S_IDLE: if (req) begin
+                op <= op_i; single <= single_i; rn <= rn_i; ve <= ve_i;
+                op_a <= a; op_b <= b; op_c <= c; state <= S_U;
+            end
+            S_U: begin
+                fa <= ua; fb <= ub; fc <= uc;
                 if (need_mul) begin state <= S_MUL; mul_acc <= '0; mcnt <= 2'd0; end
                 else if (need_div) begin
                     state <= S_DIV; dcnt <= 6'd30;
-                    div_quo <= {60'd0, (fa.m >= fb.m)};
-                    div_rem <= (fa.m >= fb.m) ? {1'b0, fa.m - fb.m} : {1'b0, fa.m};
+                    div_quo <= {60'd0, (ua.m >= ub.m)};
+                    div_rem <= (ua.m >= ub.m) ? {1'b0, ua.m - ub.m} : {1'b0, ua.m};
                 end else state <= S_A;
             end
             S_MUL: begin
@@ -434,14 +470,16 @@ module ppc_fpu (
             S_A: begin
                 flags_a <= {1'b0, 1'b0, zx, a_xx, vxsnan, vxisi, vxidi, vxzdz, vximz, vxvc, vxcvi};
                 set_fprf <= a_setf; cmp <= a_cmp;
-                q_gen <= a_gen; q_Rp <= a_Rp; q_Rb <= a_Rb; q_R <= a_R;
+                q_gen <= a_gen; q_R <= a_R;
                 q_sp <= sp; q_sb <= sb; q_sr <= a_sr; q_Ebase <= a_Ebase;
+                g_Mp <= Mp; g_Mb <= Mb; g_Ep <= Ep; g_Eb <= Eb;
                 if (a_fin) begin
                     res <= a_res; fr <= a_fr; fi <= a_fi; fprf <= a_fprf;
                     exc <= {1'b0, 1'b0, zx, a_xx, vxsnan, vxisi, vxidi, vxzdz, vximz, vxvc, vxcvi};
                     state <= S_DONE;
-                end else state <= S_B;
+                end else state <= a_gen ? S_A2 : S_B;
             end
+            S_A2: begin q_Rp <= z_Rp; q_Rb <= z_Rb; q_Ebase <= z_Ebase; state <= S_B; end
             S_B: begin
                 r_R <= b_R; r_sr <= b_sr;
                 if (b_zero) begin
@@ -451,7 +489,8 @@ module ppc_fpu (
                 end else state <= S_C;
             end
             S_C: begin n_N <= c_N; n_e <= c_e; state <= S_D; end
-            S_D: begin
+            S_D: begin t_N2 <= N2; t_tiny <= tiny; state <= S_D2; end
+            S_D2: begin
                 res <= d_res; fr <= d_fr; fi <= d_fi; fprf <= classify(d_res);
                 exc <= flags_a | {d_ox, d_ux, 1'b0, d_xx, 7'd0};
                 state <= S_DONE;

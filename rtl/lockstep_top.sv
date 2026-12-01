@@ -62,7 +62,19 @@ module lockstep_top #(
     output logic dut_tr_st,
     output logic [31:0] dut_tr_st_addr,
     output logic [31:0] dut_tr_st_data,
-    output logic [1:0] dut_tr_st_size
+    output logic [1:0] dut_tr_st_size,
+    output logic dut_tr2_valid,
+    output logic [31:0] dut_tr2_pc,
+    output logic [31:0] dut_tr2_insn,
+    output logic dut_tr2_rf_we,
+    output logic [4:0] dut_tr2_rf_idx,
+    output logic [31:0] dut_tr2_rf_val,
+    output logic [31:0] dut_tr2_cr,
+    output logic [31:0] dut_tr2_xer,
+    output logic [31:0] dut_tr2_lr,
+    output logic [31:0] dut_tr2_ctr,
+    output logic [31:0] dut_tr2_msr,
+    output logic dut_tr2_first
 );
     soc_top #(.CORE(0), .QUIET(1), .MEM_BYTES(MEM_BYTES), .RESET_PC(RESET_PC)) ref_soc (
         .clk, .rst,
@@ -92,7 +104,9 @@ module lockstep_top #(
         .tr_st(ref_tr_st),
         .tr_st_addr(ref_tr_st_addr),
         .tr_st_data(ref_tr_st_data),
-        .tr_st_size(ref_tr_st_size)
+        .tr_st_size(ref_tr_st_size),
+        .tr2_valid(), .tr2_pc(), .tr2_insn(), .tr2_rf_we(), .tr2_rf_idx(), .tr2_rf_val(),
+        .tr2_cr(), .tr2_xer(), .tr2_lr(), .tr2_ctr(), .tr2_msr(), .tr2_first()
     );
     soc_top #(.CORE(1), .QUIET(0), .MEM_BYTES(MEM_BYTES), .RESET_PC(RESET_PC), .BUS_JITTER(BUS_JITTER), .CACHES(CACHES)) dut_soc (
         .clk, .rst,
@@ -122,6 +136,9 @@ module lockstep_top #(
         .tr_st(dut_tr_st),
         .tr_st_addr(dut_tr_st_addr),
         .tr_st_data(dut_tr_st_data),
-        .tr_st_size(dut_tr_st_size)
+        .tr_st_size(dut_tr_st_size),
+        .tr2_valid(dut_tr2_valid), .tr2_pc(dut_tr2_pc), .tr2_insn(dut_tr2_insn),
+        .tr2_rf_we(dut_tr2_rf_we), .tr2_rf_idx(dut_tr2_rf_idx), .tr2_rf_val(dut_tr2_rf_val),
+        .tr2_cr(dut_tr2_cr), .tr2_xer(dut_tr2_xer), .tr2_lr(dut_tr2_lr), .tr2_ctr(dut_tr2_ctr), .tr2_msr(dut_tr2_msr), .tr2_first(dut_tr2_first)
     );
 endmodule

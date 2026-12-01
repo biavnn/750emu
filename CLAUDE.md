@@ -15,16 +15,24 @@ tools/setup.sh --linux    # also builds the Linux image and boots it
 
 Developed on Ubuntu 24.04 (Verilator 5.020, GCC 13 cross-compiler, QEMU 8.2).
 
+On macOS (or any non-Ubuntu host with Docker, e.g. OrbStack), run everything
+in the same toolchain inside a container: `tools/dev.sh make test`, or
+`tools/dev.sh` for a shell. The image (`tools/docker/Dockerfile`) is built on
+first use; it runs natively on Apple Silicon. The full suite passes there.
+
 ## Everyday commands
 
 ```
 make test                     # everything below except Linux and random tests (~5 min)
+make cachetest                # the cache alone: random reads against a memory model (part of make test)
 make randtest N=20            # random integer programs vs QEMU
 make fprandtest N=10          # random + boundary floating-point programs vs QEMU
 make linux-test LINUX_OUT=../linux-build/out     # boot Linux on QEMU, pipeline, and lockstep
 make linux-jitter LINUX_OUT=../linux-build/out   # Linux boot in lockstep with random bus wait states
 make run T=hello              # one program on the pipeline simulator
 build/ls/Vlockstep_top +img=build/sys/mmu.hex    # one test in lockstep; prints the first divergence
+build/sim1/Vsoc_top +img=build/sw/sort.hex +pipestats   # where the pipeline's cycles went, by cause
+build/linux/Vsoc_top +bin=../linux-build/out/linux-sim.bin +max_cycles=2000000000 +pipestats +cachestats  # same for the Linux boot
 ```
 
 ## How the design is organised
@@ -46,8 +54,62 @@ build/ls/Vlockstep_top +img=build/sys/mmu.hex    # one test in lockstep; prints 
 - The pipeline's memory buses are request/grant with a later `rvalid`; one
   request outstanding per bus, and a slave grants a new request only once the
   previous response has been delivered. `rtl/cache.sv` relies on that.
-- `ppc_exec` contains two multi-cycle units (FPU, integer divider) and raises
+- `ppc_exec` contains three multi-cycle units (FPU, integer divider, integer multiplier) and raises
   `busy`; a core must not complete the step while it is high.
+- The pipeline reads the register file one cycle before a step executes
+  (`e_*_idx`, `pre_*`, `e_rdy` in `ppc_pipe.sv`; indices from `ppc_ridx.sv`).
+  A step's read indices must stay a function of the instruction and the
+  sequencer state only. The next step of a multi-step instruction is
+  read early on the assumption that the sequencer counter goes up by one
+  (`ms_reg_p`); any other next counter still works but costs a cycle.
+- `mtmsr` refetches what follows only if it changes MSR bits other than EE
+  and RI.
+- Branch prediction (history-indexed counters, target buffer in block RAM
+  read a cycle ahead, return stack) lives in `ppc_pipe.sv` and is only a
+  hint: EX checks every prediction, and ID redirects fetch when the target
+  buffer disagrees with it. Predictor contents never affect results.
+- Fetch is two-wide: F1 asks for an 8-byte pair, F2 puts one or two
+  instructions into a four-entry queue (`fq`), and ID is the head of the
+  queue. The cache's second word is optional (`ibus_rvalid2`); `BUS_JITTER`
+  builds withhold it at random to exercise that.
+- Two instructions can execute per cycle: `ppc_exec` runs one and
+  `ppc_alu2` (simple integer instructions only) the other. `ppc_pair.sv`
+  decides, from the two instructions alone, whether the first two in the
+  queue may share a cycle and in which order ("pair": older in `ppc_exec`;
+  "swap": older in `ppc_alu2`). It must be conservative: a wrong yes is a
+  wrong result. Anything dynamic is handled in `ppc_pipe.sv`: the second
+  lane's instruction is dropped if the first is redirected; if the
+  decrementer expires between the two they are separated (`demote`,
+  `swap_blk`/`solo`); in swapped order an interrupt is taken at the older
+  instruction's address (`sw_int`).
+- In swapped order a `bc` beside the compare it tests is not resolved in EX:
+  it goes ahead as predicted and is checked the next cycle from registers
+  (`lb_*`, `late_mis`), which stops whatever is in EX then. Do not feed
+  `ppc_alu2` results into `ppc_exec` in the same cycle; that path was tried
+  and cost 12 MHz.
+- A new instruction in `ppc_alu2` must compute exactly what `ppc_exec` does
+  for it (lockstep checks every step), and `ppc_pair`'s tables must know
+  what any instruction allowed to pair reads and writes.
+- The retire trace has a second port (`tr2_*`, with `tr2_first` saying which
+  of the two steps is older); the lockstep testbench merges them. The
+  register file has a third bank (`gpr2`) for the second lane's result.
+- `cache.sv` with PREFETCH=1 fetches the next line in the background and is
+  read-only (no writes); the valid bits are flip-flops written through one
+  address (`v_way`/`v_idx`), because every extra write address costs a
+  decoder per bit.
+- Forwarding in EX uses registered match bits (`fe_*`) computed the cycle
+  before from the values MEM, WB and the read indices are about to take. If
+  you change when `m`, `w` or `e_*_idx` are loaded, change `fe_next` with it;
+  Verilator stops with "registered forwarding match is wrong" otherwise.
+- The test binaries in build/ depend on the compiler: GCC 13 (the container)
+  and GCC 15 (Ubuntu 26.04) give different instruction counts and CPI.
+- The effective address that leaves `ppc_exec` comes from the one-adder
+  block (`ea_fast`), not from the `ea = ...` lines in the main decode block.
+  A new addressing case must be added in both; Verilator stops with "one-adder
+  EA ... differs" if they disagree.
+- Storage that should be RAM (register file, TLB entries, cache arrays) is
+  written from its own clocked block with no reset; keep it that way or
+  Vivado turns it back into flip-flops.
 
 ## How changes are verified (please keep doing this)
 
@@ -89,6 +151,18 @@ build/ls/Vlockstep_top +img=build/sys/mmu.hex    # one test in lockstep; prints 
 
 ## Not done yet (see README for detail)
 
-Synthesis and FPGA bring-up, a branch target buffer, wider caches, `fres`/`frsqrte`,
+Timing closure and FPGA bring-up, wider data cache, `fres`/`frsqrte`,
 trapping FP exceptions, an interactive Linux console, the Mac OS 9 platform.
-Nothing has been synthesised: resource and timing numbers are unknown.
+
+Synthesis: `tools/vivado.sh` (Vivado 2026.2 in /opt/Xilinx, out-of-context
+place and route, about 30 min; `PART=`, `PERIOD_NS=`, `OUT=` override) and
+`tools/synth.sh` (Yosys, logic only). Results and what limits timing are in
+the README under "Synthesis results": 50.6 MHz on xc7a100tcsg324-1 with
+0.24 ns of slack, and results vary by more than that between runs, so re-run
+it after any change to ID, EX, the MMU, the caches or the FPU. Anything that
+depends on whether EX completes this cycle (`ex_go`, `adv`, `redirect`) must
+reach registers through as little logic as possible: see how the fetch queue
+selects between two precomputed next states. Vivado 2026.2 segfaults in a post-route phys_opt_design on
+this design; that pass is off unless POST_ROUTE_PHYSOPT=1. Set
+PERIOD_NS near the expected result; a far-too-tight target makes the router
+do worse.

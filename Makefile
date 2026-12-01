@@ -18,9 +18,9 @@ CFLAGS_BARE   := $(CFLAGS_COMMON) -ffreestanding -fno-builtin -msdata=none -G 0
 LDFLAGS_BARE  := -Wl,--build-id=none -nostdlib -nostartfiles -static -no-pie -T sw/common/link.ld
 CFLAGS_LINUX  := $(CFLAGS_COMMON) -static -no-pie
 
-RTL := rtl/ppc_pkg.sv rtl/ppc_fpu.sv rtl/ppc_div.sv rtl/ppc_exec.sv rtl/ppc_mmu.sv rtl/ppc_core.sv rtl/ppc_pipe.sv rtl/cache.sv rtl/soc_top.sv
+RTL := rtl/ppc_pkg.sv rtl/ppc_fpu.sv rtl/ppc_div.sv rtl/ppc_mul.sv rtl/ppc_ridx.sv rtl/ppc_alu2.sv rtl/ppc_pair.sv rtl/ppc_exec.sv rtl/ppc_mmu.sv rtl/ppc_core.sv rtl/ppc_pipe.sv rtl/cache.sv rtl/soc_top.sv
 
-.PHONY: all sim tests test run clean randtest fprandtest linux-sim linux-test linux-jitter
+.PHONY: all sim tests test run clean randtest fprandtest linux-sim linux-test linux-jitter cachetest
 .SECONDARY:
 all: sim tests
 
@@ -82,7 +82,10 @@ extra_src = $(wildcard sw/tests/$(1).S)
 COMMON_BARE  := sw/common/crt0.S sw/common/bare.c sw/common/tprintf.c sw/common/exc.c
 COMMON_LINUX := sw/common/linux.c sw/common/tprintf.c
 
-$(BUILD)/sw/%.elf: sw/tests/%.c $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
+# (the assembly companions are prerequisites of every test, so editing one rebuilds)
+TESTS_S := $(wildcard sw/tests/*.S)
+SYS_S   := $(wildcard sw/sys/*.S)
+$(BUILD)/sw/%.elf: sw/tests/%.c $(TESTS_S) $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_BARE) $(LDFLAGS_BARE) -o $@ $(COMMON_BARE) $< $(call extra_src,$*) -lgcc
 	$(OBJDUMP) -d $@ > $(BUILD)/sw/$*.dis
@@ -91,17 +94,17 @@ $(BUILD)/sw/%.hex: $(BUILD)/sw/%.elf tools/bin2hex.py
 	$(OBJCOPY) -O binary $< $(BUILD)/sw/$*.bin
 	python3 tools/bin2hex.py $(BUILD)/sw/$*.bin $@
 
-$(BUILD)/sw/%.linux: sw/tests/%.c $(COMMON_LINUX) sw/common/tlib.h
+$(BUILD)/sw/%.linux: sw/tests/%.c $(TESTS_S) $(COMMON_LINUX) sw/common/tlib.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_LINUX) -o $@ $(COMMON_LINUX) $< $(call extra_src,$*)
 
 # supervisor-mode tests: bare-metal for the SoC (.elf/.hex) and for QEMU 40p (.q.elf)
 sys_src = sw/sys/$(1).c $(wildcard sw/sys/$(1).S)
-$(BUILD)/sys/%.elf: sw/sys/%.c $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
+$(BUILD)/sys/%.elf: sw/sys/%.c $(SYS_S) $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_BARE) $(LDFLAGS_BARE) -o $@ $(COMMON_BARE) $(call sys_src,$*) -lgcc
 	$(OBJDUMP) -d $@ > $(BUILD)/sys/$*.dis
-$(BUILD)/sys/%.q.elf: sw/sys/%.c $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
+$(BUILD)/sys/%.q.elf: sw/sys/%.c $(SYS_S) $(COMMON_BARE) sw/common/link.ld sw/common/tlib.h sw/common/exc.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_BARE) -DPLAT_QEMU_40P $(LDFLAGS_BARE) -o $@ $(COMMON_BARE) $(call sys_src,$*) -lgcc
 $(BUILD)/sys/%.hex: $(BUILD)/sys/%.elf tools/bin2hex.py
@@ -119,6 +122,7 @@ test: all
 	@echo "== lockstep pipeline vs reference"; tools/lockstep.sh $(LS) $(BUILD)/sw $(TESTS)
 	@echo "== supervisor tests vs QEMU system (750 on 40p) + lockstep"; tools/systest.sh $(BUILD)/sys $(SYSTESTS)
 	@echo "== lockstep with random bus wait states"; tools/lockstep.sh $(LSJ) $(BUILD)/sw $(TESTS) && tools/lockstep.sh $(LSJ) $(BUILD)/sys $(SYSTESTS)
+	@echo "== cache alone, random reads"; $(MAKE) --no-print-directory cachetest
 
 clean:
 	rm -rf $(BUILD)
@@ -133,3 +137,14 @@ randtest: sim
 # Random floating-point tests: make fprandtest [SEED=1] [N=20] [LEN=1500]
 fprandtest: sim
 	GEN=tools/gen_fprand.py DRV=sw/rand/fprand.c TAG=fprand tools/randtest.sh $(SEED) $(N) $(LEN)
+
+# Stand-alone random test of the cache as a read-only cache with next-line
+# prefetch and two-word responses (a tiny cache, so lines are evicted constantly).
+CACHETB := $(BUILD)/cachetb/Vcache
+$(CACHETB): rtl/cache.sv sim/tb_cache.cpp
+	@mkdir -p $(dir $@)
+	verilator --cc --exe --build -j 0 -O3 -Wall -Wno-fatal --top-module cache -GSETS=8 -GWAYS=2 -GPREFETCH=1 -GPAIR=1 -GPAIR_JITTER=1 \
+	    -Mdir $(dir $@) -o Vcache $(abspath rtl/cache.sv sim/tb_cache.cpp) >$(dir $@)/verilator.log 2>&1 || (cat $(dir $@)/verilator.log; false)
+cachetest: $(CACHETB)
+	@for s in 1 2 3 4; do $(CACHETB) +seed=$$s +cycles=3000000 || exit 1; done
+

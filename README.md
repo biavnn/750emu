@@ -20,9 +20,14 @@ identical instruction semantics:
 
 - `rtl/ppc_core.sv`: single-cycle reference core (stage 0), easy to read, the golden RTL model
 - `rtl/ppc_pipe.sv`: 6-stage in-order pipeline (F1/F2/ID/EX/MEM/WB) with full
-  forwarding, a load-use interlock, static branch prediction in ID (taken for
-  `b`, unconditional `bc`/`blr`/`bctr`, and backward `bc`), and a sequencer for
-  multi-step instructions
+  forwarding, a load-use interlock, branch prediction and a sequencer for
+  multi-step instructions. It fetches two instructions per cycle into a
+  four-entry queue and can execute two per cycle (see "Two instructions per
+  cycle" below)
+- Branch prediction: 4096 2-bit counters indexed by PC xor six bits of
+  branch history, a 4096-entry branch target buffer (block RAM) with one bit
+  of hysteresis, and an 8-entry return-address stack. EX checks every
+  prediction, so predictor contents never affect results
 
 The pipeline reaches memory through two request/response buses (`ibus`,
 `dbus`): a request is accepted when `gnt` is high and answered one or more
@@ -32,8 +37,9 @@ page-table walker uses the same protocol. The reference core keeps its simple
 same-cycle memory; because the two cores are compared per executed step, bus
 timing does not affect the comparison.
 
-`rtl/cache.sv` is a direct-mapped cache with 32-byte lines for that bus. The
-simulation SoC puts a 32 KiB instruction cache and a 32 KiB data cache between
+`rtl/cache.sv` is a cache with 32-byte lines for that bus, direct-mapped or
+set-associative (`SETS`, `WAYS`). The simulation SoC and the synthesis top put a
+64 KiB 4-way instruction cache and a 32 KiB direct-mapped data cache between
 the pipeline and memory (`CACHES=0` removes them). Read hits run at one per
 cycle; a miss fetches the whole line; writes are write-through with no
 allocation, so memory is always current. `icbi` and HID0[ICFI] invalidate the
@@ -72,16 +78,65 @@ Pipeline CPI with the caches in front of a memory that answers in one cycle:
 
 | Test | CPI |
 |---|---|
-| arith | 1.38 |
-| isa | 1.69 |
-| sort | 1.42 |
-| Linux boot | 1.92 |
+| arith | 1.15 |
+| isa | 1.21 |
+| sort | 0.92 |
+| Linux boot (7.0) | 1.15 |
+
+History of the Linux 7.0 boot figure: 2.16 after the timing work described
+under "Synthesis results" (multiplier two extra cycles, FP operations four
+more), 2.03 after reading later steps' registers early and not refetching on
+an EE-only `mtmsr`, 1.74 with branch prediction, 1.43 with the 64 KiB 4-way
+instruction cache, 1.36 with the history-indexed predictor, larger target
+buffer and return stack, 1.35 with next-line prefetch, 1.22 executing a simple
+instruction alongside the one before it, and 1.15 with the swapped order as
+well (a simple instruction alongside the one after it). The three small tests were rebuilt with GCC 15 along the
+way, so their figures are not comparable with older ones (1.38, 1.69, 1.42
+before any of this, with GCC 13 binaries).
+
+`+pipestats` on either simulator prints where the cycles went, each cycle
+charged to one cause. On the Linux boot: 66% complete one or two
+instructions (24% of instructions share a cycle), 8% are load-use
+stalls, 7% extra steps of multi-step instructions, 4% wait on
+instruction cache misses, 4% follow a fetch redirect from ID, 4%
+refill after a context-synchronising instruction (nearly all in the idle
+loop) and 3% after a mispredicted branch (6% of conditional
+branches mispredict). It also prints why instructions left ID alone.
+`+brtrace=file` writes one line per retired branch, for sizing predictors
+offline.
+
+### Two instructions per cycle
+
+The pipeline has one full execution unit (`ppc_exec`) and a second lane for
+simple integer instructions (`rtl/ppc_alu2.sv`: add/subtract with immediates
+or carries, logical, rotates and shifts, compares, sign extension). The first
+two instructions in the fetch queue execute in the same cycle when one of
+them is simple and the younger does not depend on the older
+(`rtl/ppc_pair.sv`), in either order:
+
+- any instruction, then a simple one: the simple one executes in the cycle
+  the first completes, and is dropped if the first is redirected;
+- a simple one, then any instruction: the simple one is committed with the
+  second's first step, and the second sees the condition register as the
+  simple one leaves it, so a compare and the branch that tests it go together.
+
+Loads, stores and branches always use the full unit, so at most one of those
+per cycle. Instructions that change interrupt or translation state, multi-step
+instructions and FP never share a cycle. If the decrementer expires between
+the two, they are separated (the younger one moves to the first lane, or both
+are refetched), so the interrupt is taken at exactly the same step as in the
+reference core. The retire trace has a second port; the lockstep checker
+compares both steps of every pair.
+
+Instruction cache shapes tried on the Linux boot (misses, CPI): 32 KiB
+direct-mapped 616k, 1.74; 32 KiB 2-way 408k, 1.61; 32 KiB 4-way 315k, 1.56;
+64 KiB 2-way 199k, 1.49; 64 KiB 4-way 105k, 1.43. Next-line prefetch (fetch
+line L+1 in the background after a miss on L, and on first use of a
+prefetched line) brings the 64 KiB 4-way cache to 57k misses.
 
 These are optimistic: a real memory (DDR3) will make every cache miss far more
-expensive. On the Linux boot about 2.4% of fetches and 2.2% of data reads miss
-the 32 KiB direct-mapped caches. Without caches and with the same ideal memory
-the boot runs at 1.51, so the caches currently cost time; they exist for the
-slow memory to come. `arith` is divide-heavy and pays for the iterative divider.
+expensive. On the Linux boot about 0.5% of fetches and 2.4% of data reads
+miss. The caches exist for the slow memory to come. `arith` is divide-heavy and pays for the iterative divider.
 
 Implemented ISA: integer arithmetic (all carrying, extended, overflow and record
 forms), multiply/divide, logical, shifts, rotates, `cntlzw`, `extsb`/`extsh`,
@@ -145,7 +200,9 @@ Floating point (`rtl/ppc_fpu.sv`, IEEE 754 with PowerPC semantics):
 - the 32 FPRs live in the same register file as the GPRs as 32-bit halves; an
   FP instruction takes 2 or 3 sequencer steps (operands, compute, second word)
 - integer `divw`/`divwu` use a separate iterative divider (`rtl/ppc_div.sv`,
-  17 cycles); the execute unit raises `busy` while either unit is working
+  17 cycles) and the integer multiplies a registered multiplier
+  (`rtl/ppc_mul.sv`, 2 cycles); the execute unit raises `busy` while a unit is
+  working
 
 Checked with `make fprandtest`: random FP programs plus operands constructed to
 land on rounding ties, denormal and overflow boundaries, in all rounding modes,
@@ -166,10 +223,10 @@ FP limitations and known differences from QEMU 8.2:
 - The upper word of an `fctiw` result and FPRF after an invalid conversion are
   undefined by the architecture; g3core gives the same values as QEMU.
 - The FPU is multi-cycle: a 53x17 multiplier used four times, a divider
-  producing two quotient bits per cycle, then one cycle each for alignment,
-  the 224-bit add, normalisation and rounding (roughly 5 cycles for an add, 9
-  for a multiply, 35 for a divide). Whether those stages meet timing on an
-  FPGA is unknown until synthesis; the wide adder and shifters are the risk.
+  producing two quotient bits per cycle, and registered stages for operand
+  unpacking, special cases, alignment, the 224-bit add, normalisation,
+  denormalisation and rounding (roughly 9 cycles for an add, 13 for a
+  multiply, 39 for a divide). The slowest stage is about 20 ns on an Artix-7.
 
 MMU (`rtl/ppc_mmu.sv`, shared by both cores):
 - 4 instruction + 4 data BATs, 16 segment registers (`mtsr`/`mfsr`/`mtsrin`/`mfsrin`), SDR1
@@ -207,14 +264,19 @@ rtl/ppc_pkg.sv      shared helpers
 rtl/ppc_exec.sv     decode + execute (combinational, shared by both cores)
 rtl/ppc_fpu.sv      floating-point unit (multi-cycle)
 rtl/ppc_div.sv      iterative integer divider
+rtl/ppc_mul.sv      two-cycle integer multiplier
+rtl/ppc_ridx.sv     which registers a step reads (shared by ppc_exec and the pipeline's early read)
+rtl/ppc_alu2.sv     the pipeline's second execution lane: simple integer instructions
+rtl/ppc_pair.sv     which two queued instructions may execute in the same cycle
 rtl/ppc_mmu.sv      BATs, segments, TLBs, page table walker
 rtl/ppc_core.sv     single-cycle reference core
 rtl/ppc_pipe.sv     5-stage pipeline
-rtl/cache.sv        direct-mapped write-through cache for the request/response bus
+rtl/cache.sv        write-through cache for the request/response bus (direct-mapped or N-way; next-line prefetch and two-word reads for the instruction side)
 rtl/soc_top.sv      simulation SoC: 1 MiB RAM, UART + exit MMIO at 0xF0000000; CORE=0/1 picks the core
 rtl/lockstep_top.sv both SoCs side by side for trace comparison
 sim/tb.cpp          Verilator driver (prints cycles, CPI, stalls, flushes)
 sim/tb_lockstep.cpp lockstep trace checker
+sim/tb_cache.cpp    stand-alone random test of the cache (`make cachetest`)
 sw/rand/rand.c      driver for generated random tests
 tools/gen_random.py random instruction-sequence generator
 tools/gen_fprand.py random and boundary-directed floating-point test generator
@@ -278,20 +340,79 @@ test passes when both produce identical output and exit codes.
 | Phase | Goal |
 |---|---|
 | **0** (done) | Single-cycle integer reference core, differential tests vs QEMU |
-| **1** (done) | 5-stage in-order pipeline, forwarding, load-use interlock, static branch prediction, lockstep + random testing |
+| **1** (done) | In-order pipeline, forwarding, load-use interlock, branch prediction, lockstep + random testing |
 | **2a** (done) | Exceptions: MSR, `sc`/`rfi`, program/trap/privilege, FP unavailable, decrementer + external interrupt, user mode |
 | **2b** (done) | BATs, segments, hardware page table walk, TLBs, DSI/ISI, atomics, `dcbz`, string ops, page-crossing accesses, FP state instructions; Linux 6.8 boots to user space |
 | 3 | FPU: IEEE double, fused multiply-add, FPSCR; pass IEEE test vectors |
 | 4 | Caches, DDR3 (LiteDRAM), FPGA bring-up on Artix-7 |
 | 5 | mac99-style platform (OpenPIC, MacIO/KeyLargo subset, framebuffer + NDRV), OpenBIOS, Mac OS 9 |
 
+## Synthesis results
+
+`tools/vivado.sh` runs Vivado synthesis, place and route on `rtl/g3core_top.sv`
+(pipeline + both caches, out of context) and `tools/synth.sh` a quicker
+Yosys-only resource estimate. On an Artix-7 100T (xc7a100tcsg324-1, Vivado
+2026.2): about 40,700 LUTs (64%), 10,000 flip-flops, 30.5 block RAM tiles, 7
+DSPs, and 50.6 MHz routed (a 20 ns clock is met with 0.24 ns to spare).
+Results move from run to run and between placer strategies
+(`PLACE_DIRECTIVE=`): two builds of nearly identical logic during this work
+came out at 50.1 and 47.3 MHz, so treat a margin this small as none.
+
+How it got there: 27,800 LUTs and 51.3 MHz before the work below; the
+history predictor, block-RAM target buffer and next-line prefetch took it to
+33,600 LUTs and 49.3 MHz; two-wide fetch and the second execution lane to
+40,700 LUTs and 50.6 MHz. Three things made the second lane fit in the cycle:
+- a branch never uses the compare result of the instruction beside it in the
+  same cycle (that version routed at 37.5 MHz); it is checked a cycle later;
+- each instruction's pairing class and branch counter are worked out as it
+  enters the fetch queue, so ID starts from registers;
+- the queue computes both of its possible next states and the late "ID
+  moves" signal only selects between them.
+The instruction cache is 11,500 of those LUTs, twice what it was before
+prefetch: its 2,048 valid bits are flip-flops with wide read and write
+decoding. Moving them into LUT RAM (with a generation number so a flush
+stays one cycle) is the obvious saving.
+
+The first run was 37,340 LUTs, 18,175 flip-flops and 26.9 MHz. What changed:
+- the register file and TLB entries map onto LUT RAM (the register file as two
+  single-write banks plus a flag per GPR saying which bank is current);
+- cache valid bits are looked up for the registered request, and the cache
+  array address no longer depends on whether the request is accepted;
+- the integer multiplier and the FPU work from registered operands, and the
+  FPU's alignment and rounding stages are split;
+- the register file is read the cycle before a step executes (in ID for a new
+  instruction; during the previous step for later steps of a multi-step one);
+- the effective address leaves `ppc_exec` from a single three-input adder
+  (base + displacement + per-step offset) instead of two adders in series,
+  and the page-straddle check has its own 12-bit adder. Verilator compares
+  the one-adder address with the case-by-case one on every memory access;
+- the instruction cache flush is registered (it arrives a cycle later, still
+  before the refetch that follows `icbi` or HID0[ICFI] is looked up);
+- forwarding: whether a read index matches the register MEM or WB is writing
+  is worked out the cycle before and registered, and checked in simulation
+  against the direct comparison;
+- the caches read their arrays whenever a request could be accepted, so the
+  block RAM enables do not depend on the core's request, and the MMU's
+  register write enables combine the (late) write strobe last.
+
+What limits it now: the chain through EX to the instruction cache's control
+state again (19.8 ns: effective address, data TLB and BAT lookup, the
+decision to complete the step or redirect, the fetch request), with the path
+from EX into the fetch queue just behind. Going meaningfully past 50 MHz
+means registering EX's redirect before it reaches fetch (one more cycle per
+mispredicted branch) and giving data translation its own stage.
+
 ## Next steps
 
-1. Rest of phase 4: a pipelined integer multiplier, a real-time time base,
-   separate GPR and FPR register files, 2-way (or wider) caches, per-line `icbi`,
+1. Rest of phase 4: data translation out of the EX cycle, a real-time time base,
+   separate GPR and FPR register files, a wider data cache, per-line `icbi`,
    2-way TLBs; then synthesis and FPGA bring-up on an Artix-7 board with DDR3.
-2. Performance: a branch target buffer and prediction in F1/F2 to win back the
-   extra fetch stage.
+2. Performance (see `+pipestats`): load-use stalls are now the largest single
+   loss (8% of cycles), then the extra steps of `lmw`/`stmw` (7%). About half
+   the instructions that leave ID alone do so because the next one is not
+   pairable (two loads or stores, or a dependency), and a quarter because
+   fetch has not delivered a second one. A store buffer once memory is slow.
+   Timing and area: cache valid bits in LUT RAM; a registered redirect.
 3. A fuller Linux user space as a harder test: BusyBox or a small glibc/musl
    program set, UART receive for an interactive console, an external interrupt
    controller.
