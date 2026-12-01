@@ -62,6 +62,11 @@ module ppc_pipe #(
     output logic [31:0] dbus_wdata,
     input  logic        dbus_rvalid,
     input  logic [31:0] dbus_rdata,
+    // early look into the data cache (see cache.sv, pk_*); tie pk_ok low if there is none
+    output logic [31:0] pk_addr,
+    input  logic        pk_ok,
+    input  logic [26:0] pk_line,
+    input  logic [31:0] pk_word,
     output logic [63:0] instret,
     output logic [63:0] cycles,
     output logic        tr_valid,
@@ -190,6 +195,7 @@ module ppc_pipe #(
         logic        valid;
         logic [31:0] pc, insn;
         logic        rf_we, ld;  logic [6:0] rf_idx; logic [31:0] rf_val;
+        logic        fast;                                        // ld: rf_val already holds the value loaded
         logic        mrg, acc;   logic [1:0] pos, fsize, s2d;
         logic        up_we;      logic [4:0] up_idx; logic [31:0] up_val;
         logic        st;         logic [31:0] ea, pa, st_data;
@@ -363,6 +369,7 @@ module ppc_pipe #(
     logic [6:0]  e_ra_idx, e_rb_idx, e_rs_idx, e_ms_idx;
     logic [31:0] pre_a, pre_b, pre_s, pre_m;
     logic        e_rdy;
+    logic [31:0] pk_ea;       // address the data cache was read at last cycle
 
     //
     // Whether a read index equals a register MEM or WB is writing is also
@@ -375,7 +382,7 @@ module ppc_pipe #(
 
     function automatic logic [31:0] fwd(input logic [5:0] fe, input logic [31:0] pre);
         if      (m2.valid && m2.rf_we && fe[5])        fwd = m2.rf_val;
-        else if (m.valid && m.rf_we && !m.ld && fe[4]) fwd = m.rf_val;
+        else if (m.valid && m.rf_we && (!m.ld || m.fast) && fe[4]) fwd = m.rf_val;
         else if (m.valid && m.up_we && fe[3])          fwd = m.up_val;
         else if (w2.valid && w2.rf_we && fe[2])        fwd = w2.rf_val;
         else if (w.valid && w.rf_we && fe[1])          fwd = w.rf_val;
@@ -408,7 +415,7 @@ module ppc_pipe #(
     wire uses_ra, uses_rb, uses_rs;
     assign {uses_ra, uses_rb, uses_rs} = ppc_pkg::gpr_uses(e_insn);
 
-    wire ld_use = e_valid && m.valid && m.ld &&
+    wire ld_use = e_valid && m.valid && m.ld && !m.fast &&
                   ((uses_ra && fe_a[4]) || (uses_rb && fe_b[4]) ||
                    (uses_rs && fe_s[4]) || (ms_ruse && fe_m[4]) ||
                    (e2_valid && ((x_rd_ra && fe2_a[4]) || (x_rd_rb && fe2_b[4]) || (x_rd_rs && fe2_s[4]))));
@@ -630,6 +637,54 @@ module ppc_pipe #(
     // ------------------------------------------------------------------
     // MEM
     // ------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // Early load value
+    //
+    // A load's value normally arrives from the data bus while the load is in
+    // MEM, too late in that cycle to forward, so an instruction that uses it
+    // waits a cycle. To avoid that for most loads, the address a load in ID
+    // will have, unless its base or index register is still being computed
+    // in EX, is worked out there and the data cache is read at it on the
+    // side (pk_addr, every cycle, for whatever is in ID). In any cycle the
+    // word read the cycle before is the value of the load in EX if
+    //   - that really was its address (pk_ea == ea),
+    //   - the set read holds the line of its physical address, valid and not
+    //     being written when it was read (pk_ok, pk_line),
+    //   - the step ahead of it (in EX when the cache was read, in MEM now)
+    //     was not a store to the same cache line: that store's data reaches
+    //     the cache a cycle too late for the read. (Stores before that one
+    //     are in the cache, or were being written into it during the read,
+    //     which clears pk_ok.)
+    //   - the access lies inside one word and is not a later step that
+    //     merges into an earlier one.
+    // Then the value goes into MEM as an ordinary result (m.fast) and can be
+    // forwarded from there. The load still makes its bus request and takes
+    // its architectural result from the response, as before; nothing about
+    // when EX completes depends on this path.
+    // ------------------------------------------------------------------
+    wire [31:0] d_simm  = {{16{d_insn[15]}}, d_insn[15:0]};
+    // (results sitting in MEM are forwarded into this address; what EX is
+    // computing this cycle is not, so a load whose base comes from the
+    // instruction just ahead of it gets no early value)
+    function automatic logic [31:0] pk_fwd(input logic [6:0] idx, input logic [31:0] v);
+        if      (m2.valid && m2.rf_we && {2'b0, m2.rf_idx} == idx)             pk_fwd = m2.rf_val;
+        else if (m.valid && m.rf_we && (!m.ld || m.fast) && m.rf_idx == idx)   pk_fwd = m.rf_val;
+        else if (m.valid && m.up_we && {2'b0, m.up_idx} == idx)                pk_fwd = m.up_val;
+        else                                                                   pk_fwd = v;
+    endfunction
+    assign pk_addr = ((d_insn[20:16] == 5'd0) ? 32'd0 : pk_fwd(rd_ra, rd_a)) + ((d_opcd == 6'd31) ? pk_fwd(rd_rb, rd_b) : d_simm);
+    wire [2:0]  f_nb    = (msize == 2'd2) ? 3'd4 : (msize == 2'd1) ? 3'd2 : 3'd1;
+    wire        f_split = ({1'b0, ea[1:0]} + f_nb) > 3'd4;
+    wire [2:0]  f_lane  = 3'd4 - {1'b0, ea[1:0]} - f_nb;
+    wire [4:0]  f_sh    = {f_lane[1:0], 3'b000};
+    wire [31:0] f_mask  = (msize == 2'd2) ? 32'hFFFF_FFFF : (msize == 2'd1) ? 32'h0000_FFFF : 32'h0000_00FF;
+    wire [31:0] f_data  = (pk_word >> f_sh) & f_mask;
+    wire        f_store = m.valid && m.st &&
+                          ((m.ea[31:5] == pk_ea[31:5]) || (m.ea[4:2] == 3'd7 && m.ea[1:0] != 2'd0));   // (or it may run into the next line)
+    wire        fast_ok = ld && pk_ok && (pk_ea == ea) && (pk_line == d_pa[31:5]) &&
+                          !f_store && !f_split && !ld_mrg && !ld_acc;
+    wire [31:0] fast_val = ppc_pkg::ld_result(f_data, fsize, ld_sext, ld_brev, 1'b0, 2'd0, 1'b0, 32'd0, ld_s2d);
+
     wire [31:0] m_ld_val = ppc_pkg::ld_result(dbus_rdata, m.fsize, m.sext, m.brev, m.mrg, m.pos, m.acc, m.rf_val, m.s2d);
 
     // ------------------------------------------------------------------
@@ -786,6 +841,7 @@ module ppc_pipe #(
             e_ms_active <= 0; e_ms_reg <= 0;
             m <= '0; w <= '0; for (int i = 0; i < 32; i++) gpr_sel[i] <= 2'b00;
             e_ra_idx <= 0; e_rb_idx <= 0; e_rs_idx <= 0; e_ms_idx <= 0; e_rdy <= 1;
+            pk_ea <= 0;
             pre_a <= 0; pre_b <= 0; pre_s <= 0; pre_m <= 0; fe_a <= 0; fe_b <= 0; fe_s <= 0; fe_m <= 0;
             cr <= 0; xer <= 0; lr <= 0; ctr <= 0; msr <= 0;
             srr0 <= 0; srr1 <= 0; dec_r <= 32'hFFFF_FFFF; hid0 <= 0; hid1 <= 0;
@@ -820,7 +876,7 @@ module ppc_pipe #(
                 m.valid   <= ex_go;
                 m.pc      <= e_pc_x;     m.insn   <= sw_int ? e2_insn : e_insn;
                 m.rf_we   <= (wa_en | ld) & ~dsi;   m.ld <= ld & ~dsi;
-                m.rf_idx  <= wa_idx;     m.rf_val <= wa_val;
+                m.rf_idx  <= wa_idx;     m.rf_val <= fast_ok ? fast_val : wa_val;   m.fast <= ld & ~dsi & fast_ok;
                 m.up_we   <= wb_en & ~dsi;  m.up_idx <= e_ra;    m.up_val <= wb_val;
                 m.st      <= st & ~dsi;  m.ea     <= ea;      m.pa <= d_pa;  m.st_data <= st_data;
                 m.size    <= msize;      m.sext   <= ld_sext; m.brev    <= ld_brev;
@@ -875,6 +931,8 @@ module ppc_pipe #(
                 if (fpt_we) begin fp_a <= fpt_a; fp_b <= fpt_b; end
                 if (fplo_we) fp_lo <= fplo;
             end
+
+            pk_ea <= pk_addr;
 
             // ---- early register file read for the step in EX next cycle ----
             if (!e_rdy) begin                                 // read cycle of a later step
@@ -1005,6 +1063,8 @@ module ppc_pipe #(
             (fe2_a != fe_now(e2_ra7) || fe2_b != fe_now(e2_rb7) || fe2_s != fe_now(e2_rs7)))
             $fatal(1, "ppc_pipe: registered forwarding match (second lane) is wrong at pc %h", e2_pc);
         if (!rst && e2_valid && !e_valid) $fatal(1, "ppc_pipe: second lane occupied without the first");
+        if (!rst && m.valid && m.ld && m.fast && dbus_rvalid && m_ld_val != m.rf_val)
+            $fatal(1, "ppc_pipe: early load value %h differs from the bus's %h at pc %h", m.rf_val, m_ld_val, m.pc);
     end
 
     typedef enum int {
@@ -1014,6 +1074,7 @@ module ppc_pipe #(
     longint unsigned cyc [C_N];
     longint unsigned n_misp_bc, n_misp_ind, n_exc, n_sync, n_taken, n_ld, n_st, n_br, n_mul, n_div, n_fp, n_ms_insn, n_icbi;
     longint unsigned n_pair, n_demote;
+    longint unsigned n_fast, n_f_ea, n_f_eaw, n_f_cache, n_f_line, n_f_other, n_f_st;
     int bub;            // why the front end was last emptied (a C_E_* value, 0 = no reason pending)
     logic bub_used;
     cause_t why;
@@ -1048,9 +1109,22 @@ module ppc_pipe #(
             n_misp_bc <= 0; n_misp_ind <= 0; n_exc <= 0; n_sync <= 0; n_taken <= 0;
             n_ld <= 0; n_st <= 0; n_br <= 0; n_mul <= 0; n_div <= 0; n_fp <= 0; n_ms_insn <= 0; n_icbi <= 0;
             bub <= 0; bub_used <= 0; n_pair <= 0; n_demote <= 0;
+            n_fast <= 0; n_f_ea <= 0; n_f_eaw <= 0; n_f_st <= 0; n_f_cache <= 0; n_f_line <= 0; n_f_other <= 0;
         end else begin
             cyc[why] <= cyc[why] + 1;
             if (b_go) n_pair <= n_pair + 1;
+            if (ex_go && ld && !dsi) begin
+                if (fast_ok)                       n_fast    <= n_fast + 1;
+                else if (pk_ea != ea) begin
+                    n_f_ea <= n_f_ea + 1;
+                    // would forwarding what was in MEM during the read have been enough?
+                    if (fe_a[5:3] == 3'd0 && (e_opcd != 6'd31 || fe_b[5:3] == 3'd0)) n_f_eaw <= n_f_eaw + 1;
+                end
+                else if (f_store)                  n_f_st    <= n_f_st + 1;
+                else if (!pk_ok)                   n_f_cache <= n_f_cache + 1;
+                else if (pk_line != d_pa[31:5])    n_f_line  <= n_f_line + 1;
+                else                               n_f_other <= n_f_other + 1;
+            end
             if (demote) n_demote <= n_demote + 1;
             if (!e_valid && bub != 0) bub_used <= 1;
             if (e_valid && bub_used) begin bub <= 0; bub_used <= 0; end
@@ -1126,6 +1200,8 @@ module ppc_pipe #(
         for (int i = 0; i < C_N; i++)
             $display("pipestats: %6.2f%%  %6.3f cyc/insn  %12d  %s", 100.0 * real'(cyc[i]) / real'(tot),
                      real'(cyc[i]) / real'(cyc[C_RETIRE] + n_pair), cyc[i], names[i]);
+        $display("pipestats: loads with an early value %0d; without: base register not ready in ID %0d (%0d of them not from the instruction just ahead), store to the same line just ahead %0d, not in cache or set busy %0d, set holds another page %0d, other %0d",
+                 n_fast, n_f_ea, n_f_eaw, n_f_st, n_f_cache, n_f_line, n_f_other);
         $display("pipestats: events: mispredict bc=%0d other=%0d  exceptions=%0d  ctx-sync=%0d (icbi=%0d)  ID-redirects=%0d",
                  n_misp_bc, n_misp_ind, n_exc, n_sync, n_icbi, n_taken);
         $display("pipestats: retired: loads=%0d stores=%0d branches=%0d mul=%0d div=%0d fp=%0d multi-step=%0d",

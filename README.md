@@ -78,10 +78,10 @@ Pipeline CPI with the caches in front of a memory that answers in one cycle:
 
 | Test | CPI |
 |---|---|
-| arith | 1.15 |
+| arith | 1.14 |
 | isa | 1.21 |
-| sort | 0.92 |
-| Linux boot (7.0) | 1.15 |
+| sort | 0.85 |
+| Linux boot (7.0) | 1.11 |
 
 History of the Linux 7.0 boot figure: 2.16 after the timing work described
 under "Synthesis results" (multiplier two extra cycles, FP operations four
@@ -89,19 +89,39 @@ more), 2.03 after reading later steps' registers early and not refetching on
 an EE-only `mtmsr`, 1.74 with branch prediction, 1.43 with the 64 KiB 4-way
 instruction cache, 1.36 with the history-indexed predictor, larger target
 buffer and return stack, 1.35 with next-line prefetch, 1.22 executing a simple
-instruction alongside the one before it, and 1.15 with the swapped order as
-well (a simple instruction alongside the one after it). The three small tests were rebuilt with GCC 15 along the
+instruction alongside the one before it, 1.15 with the swapped order as
+well (a simple instruction alongside the one after it), and 1.11 with load
+values read early from the data cache (below). The three small tests were rebuilt with GCC 15 along the
 way, so their figures are not comparable with older ones (1.38, 1.69, 1.42
 before any of this, with GCC 13 binaries).
 
 `+pipestats` on either simulator prints where the cycles went, each cycle
-charged to one cause. On the Linux boot: 66% complete one or two
-instructions (24% of instructions share a cycle), 8% are load-use
-stalls, 7% extra steps of multi-step instructions, 4% wait on
+charged to one cause. On the Linux boot: 69% complete one or two
+instructions (24% of instructions share a cycle), 5% are load-use
+stalls (which also counts waiting for a data cache miss), 8% extra steps of multi-step instructions, 4% wait on
 instruction cache misses, 4% follow a fetch redirect from ID, 4%
 refill after a context-synchronising instruction (nearly all in the idle
 loop) and 3% after a mispredicted branch (6% of conditional
-branches mispredict). It also prints why instructions left ID alone.
+branches mispredict). It also prints why instructions left ID alone, and
+how many loads got their value early.
+
+**Early load values.** A load's data arrives from the data bus while the
+load is in MEM, too late in the cycle to forward, so an instruction using it
+used to wait a cycle. Now the address the load in ID is going to have is
+worked out there (from the register file and from results already in MEM)
+and a second, read-only copy of the data cache is read at it on the side.
+With the load in EX, if that was its address, the set read holds its line,
+and no store just ahead of it or still in the cache touches that line, the
+word is the load's value: it goes down the pipeline as an ordinary result
+and can be forwarded. The load still makes its bus request and takes its
+architectural result from the response, so nothing about when EX completes
+depends on this, and the simulator stops if the two values ever differ. On
+the Linux boot 82% of loads get their value this way; most of the rest have
+a base register computed by the instruction just ahead. The read uses the
+effective address to pick the set, so it only finds the line when the low
+15 address bits are the same after translation (always in real mode and
+under BATs; one page in eight otherwise) until the data cache's ways are 4
+KiB.
 `+brtrace=file` writes one line per retired branch, for sizing predictors
 offline.
 
@@ -352,9 +372,9 @@ test passes when both produce identical output and exit codes.
 `tools/vivado.sh` runs Vivado synthesis, place and route on `rtl/g3core_top.sv`
 (pipeline + both caches, out of context) and `tools/synth.sh` a quicker
 Yosys-only resource estimate. On an Artix-7 100T (xc7a100tcsg324-1, Vivado
-2026.2): about 28,500 LUTs (45%), 7,900 flip-flops, 30.5 block RAM tiles, 7
-DSPs, and 51.7 MHz routed (asked for 18.5 ns; asked for 20 ns the same logic
-came out at 49.9 MHz, 0.03 ns short).
+2026.2): about 30,100 LUTs (48%), 8,000 flip-flops, 39 block RAM tiles, 7
+DSPs, and 52.6 MHz routed (asked for 18.5 ns; two builds of the early-load
+logic gave 51.4 and 52.6 MHz, and the build before it 51.7).
 Results move from run to run and between placer strategies
 (`PLACE_DIRECTIVE=`): two builds of nearly identical logic during this work
 came out at 50.1 and 47.3 MHz, so treat a margin this small as none.
@@ -364,7 +384,8 @@ history predictor, block-RAM target buffer and next-line prefetch took it to
 33,600 LUTs and 49.3 MHz; two-wide fetch and the second execution lane to
 40,700 LUTs and 50.6 MHz; moving the instruction cache's valid bits into its
 tag RAM and sending the fetch request without waiting for EX's redirect to
-28,500 LUTs and 51.7 MHz. Three things made the second lane fit in the cycle:
+28,500 LUTs and 51.7 MHz; early load values to 30,100 LUTs, 8.5 more block
+RAM tiles (the second copy of the data cache) and 52.6 MHz. Three things made the second lane fit in the cycle:
 - a branch never uses the compare result of the instruction beside it in the
   same cycle (that version routed at 37.5 MHz); it is checked a cycle later;
 - each instruction's pairing class and branch counter are worked out as it
@@ -420,14 +441,16 @@ mispredicted branch) and giving data translation its own stage.
 1. Rest of phase 4: data translation out of the EX cycle, a real-time time base,
    separate GPR and FPR register files, a wider data cache, per-line `icbi`,
    2-way TLBs; then synthesis and FPGA bring-up on an Artix-7 board with DDR3.
-2. Performance (see `+pipestats`): load-use stalls are now the largest single
-   loss (8% of cycles), then the extra steps of `lmw`/`stmw` (7%). About half
+2. Performance (see `+pipestats`): the extra steps of `lmw`/`stmw` are now
+   the largest single loss (8% of cycles), then load-use stalls (5%), which
+   are mostly loads whose base register comes from the instruction just
+   ahead, and data cache misses. A data cache with 4 KiB ways would let the
+   early read work for page-mapped user code. About half
    the instructions that leave ID alone do so because the next one is not
    pairable (two loads or stores, or a dependency), and a quarter because
    fetch has not delivered a second one. A store buffer once memory is slow.
-   Timing: the load address / data TLB / "EX completes" path is the limit;
-   computing base+displacement addresses in ID would shorten it and remove
-   most load-use stalls.
+   Timing: the load address / data TLB / "EX completes" path and the check
+   of the early load value are the limits.
 3. A fuller Linux user space as a harder test: BusyBox or a small glibc/musl
    program set, UART receive for an interactive console, an external interrupt
    controller.
