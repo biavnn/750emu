@@ -352,8 +352,9 @@ test passes when both produce identical output and exit codes.
 `tools/vivado.sh` runs Vivado synthesis, place and route on `rtl/g3core_top.sv`
 (pipeline + both caches, out of context) and `tools/synth.sh` a quicker
 Yosys-only resource estimate. On an Artix-7 100T (xc7a100tcsg324-1, Vivado
-2026.2): about 40,700 LUTs (64%), 10,000 flip-flops, 30.5 block RAM tiles, 7
-DSPs, and 50.6 MHz routed (a 20 ns clock is met with 0.24 ns to spare).
+2026.2): about 28,500 LUTs (45%), 7,900 flip-flops, 30.5 block RAM tiles, 7
+DSPs, and 51.7 MHz routed (asked for 18.5 ns; asked for 20 ns the same logic
+came out at 49.9 MHz, 0.03 ns short).
 Results move from run to run and between placer strategies
 (`PLACE_DIRECTIVE=`): two builds of nearly identical logic during this work
 came out at 50.1 and 47.3 MHz, so treat a margin this small as none.
@@ -361,17 +362,29 @@ came out at 50.1 and 47.3 MHz, so treat a margin this small as none.
 How it got there: 27,800 LUTs and 51.3 MHz before the work below; the
 history predictor, block-RAM target buffer and next-line prefetch took it to
 33,600 LUTs and 49.3 MHz; two-wide fetch and the second execution lane to
-40,700 LUTs and 50.6 MHz. Three things made the second lane fit in the cycle:
+40,700 LUTs and 50.6 MHz; moving the instruction cache's valid bits into its
+tag RAM and sending the fetch request without waiting for EX's redirect to
+28,500 LUTs and 51.7 MHz. Three things made the second lane fit in the cycle:
 - a branch never uses the compare result of the instruction beside it in the
   same cycle (that version routed at 37.5 MHz); it is checked a cycle later;
 - each instruction's pairing class and branch counter are worked out as it
   enters the fetch queue, so ID starts from registers;
 - the queue computes both of its possible next states and the late "ID
   moves" signal only selects between them.
-The instruction cache is 11,500 of those LUTs, twice what it was before
-prefetch: its 2,048 valid bits are flip-flops with wide read and write
-decoding. Moving them into LUT RAM (with a generation number so a flush
-stays one cycle) is the obvious saving.
+The instruction cache's valid bits used to be 2,048 flip-flops with wide read
+and write decoding, and the cache 11,500 LUTs. They are now a valid bit and a
+flush generation number stored beside each tag (a flush is one increment; when
+the number wraps, every 256 flushes, and after reset, the tags are swept, 512
+cycles), and the cache is about 630 LUTs.
+
+The worst path used to run from EX's branch check through "fetch is
+redirected" into the instruction cache's request. The request now goes out
+regardless; if EX redirects fetch in that cycle the request is for the wrong
+address and its response is dropped, and the fetch from the right address
+goes out as that response arrives, so a cache hit costs nothing (Linux boot
+CPI unchanged at 1.147). What limits the clock now is a load: forwarded base
+register, address adder, data TLB lookup, "does EX complete", then the fetch
+queue's choice between its two next states.
 
 The first run was 37,340 LUTs, 18,175 flip-flops and 26.9 MHz. What changed:
 - the register file and TLB entries map onto LUT RAM (the register file as two
@@ -412,7 +425,9 @@ mispredicted branch) and giving data translation its own stage.
    the instructions that leave ID alone do so because the next one is not
    pairable (two loads or stores, or a dependency), and a quarter because
    fetch has not delivered a second one. A store buffer once memory is slow.
-   Timing and area: cache valid bits in LUT RAM; a registered redirect.
+   Timing: the load address / data TLB / "EX completes" path is the limit;
+   computing base+displacement addresses in ID would shorten it and remove
+   most load-use stalls.
 3. A fuller Linux user space as a harder test: BusyBox or a small glibc/musl
    program set, UART receive for an interactive console, an external interrupt
    controller.

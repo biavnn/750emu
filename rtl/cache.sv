@@ -46,7 +46,8 @@ module cache #(
     parameter int WAYS = 1,
     parameter bit PREFETCH = 0,
     parameter bit PAIR = 0,
-    parameter bit PAIR_JITTER = 0            // simulation: withhold the second word at random
+    parameter bit PAIR_JITTER = 0,           // simulation: withhold the second word at random
+    parameter int GENW = 8                   // PREFETCH: width of the flush generation number
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -74,7 +75,20 @@ module cache #(
     localparam int TAGW = 32 - 5 - IW;
     localparam int WW   = (WAYS > 1) ? $clog2(WAYS) : 1;
 
+    // Valid bits. A read-only cache (PREFETCH) keeps them in the tag RAM, as a
+    // valid bit and the number of the flush generation the line was written
+    // in: a line is valid if its number is the current one, so a flush is one
+    // increment. When the number wraps, and after reset, every entry is
+    // rewritten as not valid (`sw_*`, one set per cycle) before the cache
+    // accepts anything. A cache that takes writes keeps flip-flops, because
+    // an access across a word boundary invalidates two sets at once.
+    localparam bit VRAM = PREFETCH;
     logic [SETS-1:0] valid [WAYS];
+    logic [GENW-1:0] cur_gen;
+    logic            sw_pend;                 // sweep in progress: nothing is valid
+    logic [IW-1:0]   sw_idx;
+    logic            rd_v [WAYS];             // registered with rd_tag
+    logic [GENW-1:0] rd_gen [WAYS];
     // replacement pointer per set: any value is a legal way, so no reset (LUT RAM)
     (* ram_style = "distributed" *) logic [WW-1:0] vict [SETS];
     initial for (int i = 0; i < SETS; i++) vict[i] = '0;
@@ -115,18 +129,26 @@ module cache #(
     wire [2:0]      q_nb   = (q_size == 2'd2) ? 3'd4 : (q_size == 2'd1) ? 3'd2 : 3'd1;
     wire            q_split = ({1'b0, q_addr[1:0]} + q_nb) > 3'd4;       // crosses a word boundary
     wire            q_cacheable = (q_addr[31:28] != 4'hF) && !q_split;
-    // The valid bits are flip-flops (they must all clear at once on a flush)
-    // and are read here, for the request being served, rather than alongside
-    // the tag when the request is accepted: that keeps their wide read
-    // multiplexer off the end of the core's request path.
+    // Flip-flop valid bits are read here, for the request being served, rather
+    // than alongside the tag when the request is accepted: that keeps their
+    // wide read multiplexer off the end of the core's request path. Valid bits
+    // in the tag RAM are as they were when the tags were read; the only way a
+    // line stops being valid after that without a flush is a background fetch
+    // starting to replace it, and the data read with the tags is still that
+    // line's data.
+    logic            vq [WAYS], vn [WAYS];    // valid: way w of the set of q_idx, of nl_idx
+    always_comb for (int w = 0; w < WAYS; w++) begin
+        vq[w] = VRAM ? (rd_v[w] && rd_gen[w] == cur_gen && !sw_pend) : valid[w][q_idx];
+        vn[w] = VRAM ? vq[w] : valid[w][nl_idx];     // (rd_* hold the set of nl_idx when vn is used)
+    end
     logic            hit;
     logic [WW-1:0]   hit_way, inv_way, victim;
     logic            inv_any;
     always_comb begin
         hit = 1'b0; hit_way = '0; inv_any = 1'b0; inv_way = '0;
         for (int w = WAYS - 1; w >= 0; w--) begin
-            if (valid[w][q_idx] && rd_tag[w] == q_tag) begin hit = 1'b1; hit_way = WW'(w); end
-            if (!valid[w][q_idx]) begin inv_any = 1'b1; inv_way = WW'(w); end
+            if (vq[w] && rd_tag[w] == q_tag) begin hit = 1'b1; hit_way = WW'(w); end
+            if (!vq[w]) begin inv_any = 1'b1; inv_way = WW'(w); end
         end
         victim = inv_any ? inv_way : WW'(int'(vict[q_idx]) % WAYS);
     end
@@ -143,8 +165,8 @@ module cache #(
     always_comb begin
         nl_hit = 1'b0; nl_inv_any = 1'b0; nl_inv_way = '0;
         for (int w = WAYS - 1; w >= 0; w--) begin
-            if (valid[w][nl_idx] && rd_tag[w] == nl_tag) nl_hit = 1'b1;     // (rd_tag holds the tags of nl_idx when this is used)
-            if (!valid[w][nl_idx]) begin nl_inv_any = 1'b1; nl_inv_way = WW'(w); end
+            if (vn[w] && rd_tag[w] == nl_tag) nl_hit = 1'b1;     // (rd_tag holds the tags of nl_idx when this is used)
+            if (!vn[w]) begin nl_inv_any = 1'b1; nl_inv_way = WW'(w); end
         end
     end
     wire [WW-1:0]   nl_victim = nl_inv_any ? nl_inv_way : WW'(int'(vict[nl_idx]) % WAYS);
@@ -154,12 +176,6 @@ module cache #(
     wire            bg_next   = bg_act && (bg_ph == BG_RSP) && m_rvalid && (bg_cnt != 3'd7);
     wire            bg_req    = bg_act && ((bg_ph == BG_REQ) || bg_next);
     wire            bg_word   = bg_act && (bg_ph == BG_RSP) && m_rvalid;
-    // A fill and a background fetch never overlap, so the valid bits are
-    // set and cleared through one address (they are flip-flops: every extra
-    // write address costs a decoder per bit).
-    wire            bg_on     = PREFETCH && bg_act;
-    wire [WW-1:0]   v_way     = bg_on ? bg_way : fill_way;
-    wire [IW-1:0]   v_idx     = bg_on ? bg_idx : q_idx;
 
     // big-endian byte lanes inside the cached word
     wire [2:0]  q_lane = 3'd4 - {1'b0, q_addr[1:0]} - q_nb;            // bytes to the right of the access
@@ -172,7 +188,7 @@ module cache #(
     wire fill_next = (state == FILL_RSP) && m_rvalid && (cnt != 3'd7);   // next word, back to back
     wire filling   = (state == FILL_REQ) || fill_next;
 
-    assign c_gnt    = (state == IDLE) || (state == NLCHK) || (hit_rd && !pf_first) || wr_done;
+    assign c_gnt    = (((state == IDLE) || (state == NLCHK)) && !(VRAM && sw_pend)) || (hit_rd && !pf_first) || wr_done;
     wire   take     = c_req && c_gnt;
     assign c_rvalid = hit_rd || wr_done || (state == FWD_RSP && m_rvalid);
     assign c_rdata  = hit_rd ? ((rd_word & q_mask) >> q_sh) : m_rdata;
@@ -211,11 +227,22 @@ module cache #(
     wire [WW-1:0]     tw_way  = bg_last ? bg_way : fill_way;
     wire [IW-1:0]     tw_idx  = bg_last ? bg_idx : q_idx;
     wire [TAGW-1:0]   tw_tag  = bg_last ? bg_line[26 -: TAGW] : q_tag;
+    // Tag RAM entry: {valid, generation, tag}. Besides a line's tag, two
+    // things are written through the same port, both as "not valid": the way
+    // a background fetch is about to replace (before any of it is
+    // overwritten: the first word arrives two cycles later at the earliest),
+    // and every set in turn during a sweep, in cycles the port is free.
+    wire              tw_v    = tag_we && !flush && (bg_last ? !bg_cancel : !fill_cancel);
+    wire              inv_we  = VRAM && !rst && bg_act && (bg_ph == BG_INV);
+    wire              sw_we   = VRAM && !rst && sw_pend && !tag_we && !inv_we;
+    wire [IW-1:0]     ta_idx  = sw_we ? sw_idx : inv_we ? bg_idx : tw_idx;
 
     for (genvar g = 0; g < WAYS; g++) begin : g_way
-        logic [TAGW-1:0] tags [SETS];
-        always_ff @(posedge clk) if (tag_we && tw_way == WW'(g)) tags[tw_idx] <= tw_tag;
-        always_ff @(posedge clk) if (rd_en) rd_tag[g] <= tags[rd_idx];
+        logic [TAGW+GENW:0] tags [SETS];
+        initial for (int i = 0; i < SETS; i++) tags[i] = '0;
+        wire t_we = (tag_we && tw_way == WW'(g)) || (inv_we && bg_way == WW'(g)) || sw_we;
+        always_ff @(posedge clk) if (t_we) tags[ta_idx] <= {tw_v, cur_gen, tw_tag};
+        always_ff @(posedge clk) if (rd_en) {rd_v[g], rd_gen[g], rd_tag[g]} <= tags[rd_idx];
         if (PAIR) begin : g_pair
             logic [31:0] data_e [SETS * 4];
             logic [31:0] data_o [SETS * 4];
@@ -255,31 +282,39 @@ module cache #(
             bg_act <= 1'b0; bg_cancel <= 1'b0; bg_ph <= BG_INV; bg_cnt <= 3'd0; bg_way <= '0; bg_line <= '0;
             pf_valid <= 1'b0; pf_line <= '0; q_is_pf <= 1'b0; n_pf <= 0;
             for (int w = 0; w < WAYS; w++) valid[w] <= '0;
+            cur_gen <= '0; sw_pend <= VRAM; sw_idx <= '0;
             n_hit <= 0; n_miss <= 0;
         end else begin
             if (flush) begin
-                for (int w = 0; w < WAYS; w++) valid[w] <= '0;
+                if (!VRAM) for (int w = 0; w < WAYS; w++) valid[w] <= '0;
                 fill_cancel <= 1'b1;
+            end
+            if (VRAM) begin
+                if (sw_we) begin
+                    sw_idx <= sw_idx + IW'(1);
+                    if (sw_idx == IW'(SETS - 1)) sw_pend <= 1'b0;
+                end
+                if (flush) begin
+                    cur_gen <= cur_gen + GENW'(1);
+                    if (&cur_gen) begin sw_pend <= 1'b1; sw_idx <= '0; end   // the number wraps: start again from nothing
+                end
             end
 
             // background fetch of the next line, one word per response like a fill
             if (bg_act) case (bg_ph)
-                // The way being replaced stops being valid before any of it is
-                // overwritten (the first word arrives two cycles from here at the earliest).
-                BG_INV: begin valid[v_way][v_idx] <= 1'b0; bg_ph <= BG_REQ; end
+                BG_INV: bg_ph <= BG_REQ;                  // (the way being replaced is marked not valid: inv_we)
                 BG_REQ: if (m_gnt) bg_ph <= BG_RSP;
                 BG_RSP: if (m_rvalid) begin
                     bg_cnt <= bg_cnt + 3'd1;
                     if (bg_cnt == 3'd7) bg_ph <= BG_DONE;
                     else if (!m_gnt) bg_ph <= BG_REQ;
                 end
-                // The line becomes valid a cycle after its tag is written, so a
-                // lookup whose tag read crossed that write still sees a miss
-                // (and then waits here and reads again).
+                // One more cycle after the tag is written: a lookup whose tag
+                // read crossed that write sees a miss, finds the fetch still
+                // active, waits and reads again.
                 default: begin
                     bg_act <= 1'b0;
                     if (!bg_cancel && !flush) begin
-                        valid[v_way][v_idx] <= 1'b1;
                         pf_valid <= 1'b1; pf_line <= bg_line;
                     end
                 end
@@ -300,8 +335,8 @@ module cache #(
                         n_hit <= n_hit + 64'd1;
                         state <= IDLE;                      // unless another request is taken below
                         if (pf_first) begin pf_valid <= 1'b0; state <= NLCHK; end
-                    end else if (bg_act) begin
-                        state <= WAITBG;                    // memory is busy with the background fetch
+                    end else if (bg_act || (VRAM && sw_pend)) begin
+                        state <= WAITBG;                    // memory is busy with the background fetch (or: sweep)
                     end else if (!q_cacheable) begin
                         state <= FWD_REQ;
                     end else begin
@@ -311,12 +346,12 @@ module cache #(
                     end
                 end
                 NLCHK: state <= IDLE;                       // unless another request is taken below
-                WAITBG: if (!bg_act) state <= REREAD;
+                WAITBG: if (!bg_act && !(VRAM && sw_pend)) state <= REREAD;
                 FILL_REQ: if (m_gnt) state <= FILL_RSP;
                 FILL_RSP: if (m_rvalid) begin
                     cnt <= cnt + 3'd1;              // the word is written through dw_* above
                     if (cnt == 3'd7) begin                      // (the tag is written through tag_we above)
-                        if (!fill_cancel && !flush) valid[v_way][v_idx] <= 1'b1;
+                        if (!VRAM && !fill_cancel && !flush) valid[fill_way][q_idx] <= 1'b1;
                         state <= REREAD;
                     end else if (!m_gnt) state <= FILL_REQ;  // next request already accepted otherwise
                 end
@@ -329,7 +364,7 @@ module cache #(
             // Start a background fetch of the next line: as a miss's fill ends,
             // or after the tag read made on first use of a prefetched line.
             // rd_tag holds the next line's tags in both cases.
-            if (nl_ok && !nl_hit && !bg_act && !flush &&
+            if (nl_ok && !nl_hit && !bg_act && !flush && !sw_pend &&
                 ((state == FILL_RSP && m_rvalid && cnt == 3'd7) || state == NLCHK)) begin
                 bg_act <= 1'b1; bg_cancel <= 1'b0; bg_ph <= BG_INV; bg_cnt <= 3'd0;
                 bg_line <= nl_line; bg_way <= nl_victim;
