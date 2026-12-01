@@ -33,6 +33,7 @@ make run T=hello              # one program on the pipeline simulator
 build/ls/Vlockstep_top +img=build/sys/mmu.hex    # one test in lockstep; prints the first divergence
 build/sim1/Vsoc_top +img=build/sw/sort.hex +pipestats   # where the pipeline's cycles went, by cause
 build/linux/Vsoc_top +bin=../linux-build/out/linux-sim.bin +max_cycles=2000000000 +pipestats +cachestats  # same for the Linux boot
+make linux-sim LSIM_TAG=-lat12 LSIM_G=-GMEM_LAT=12   # variant build in build/linux-lat12/: memory reads take 12 cycles
 ```
 
 ## How the design is organised
@@ -94,12 +95,13 @@ build/linux/Vsoc_top +bin=../linux-build/out/linux-sim.bin +max_cycles=200000000
   of the two steps is older); the lockstep testbench merges them. The
   register file has a third bank (`gpr2`) for the second lane's result.
 - `cache.sv` with PREFETCH=1 fetches the next line in the background and is
-  read-only (no writes). Its valid bits are in the tag RAM as {valid, flush
-  generation}: a line is valid if its generation equals `cur_gen`, a flush
-  increments `cur_gen`, and a wrap or reset sweeps the tags (`sw_*`) while
-  the cache accepts nothing. They are read with the tags, so they are as of
-  the request's acceptance, not live. A cache that takes writes still uses
-  flip-flops. `make cachetest` uses GENW=3 so wraps are frequent, and its
+  read-only (no writes). Every cache's valid bits are in the tag RAM as
+  {valid, flush generation}: a line is valid if its generation equals
+  `cur_gen`, a flush increments `cur_gen`, and a wrap or reset sweeps the
+  tags (`sw_*`) while the cache accepts nothing. They are read with the
+  tags, so they are as of the request's acceptance, not live: anything that
+  clears a valid bit must finish before the next request is accepted (a
+  store across a word boundary holds the cache in INV2 for that). `make cachetest` uses GENW=3 so wraps are frequent, and its
   memory changes at every flush so a line that survives one shows.
 - Early load values: `pk_addr` (ID) reads a second copy of the data cache
   (`cache.sv`, PEEK=1, direct-mapped only) every cycle, at a guessed

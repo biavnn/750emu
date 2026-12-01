@@ -53,9 +53,12 @@ $(LSJ): $(RTL) rtl/lockstep_top.sv sim/tb_lockstep.cpp
 	$(call verilate,lockstep_top,-GBUS_JITTER=1,rtl/lockstep_top.sv sim/tb_lockstep.cpp)
 
 # Linux-capable build of the pipeline: 32 MiB RAM, boots from the stub at 0x01F00000
-LSIM := $(BUILD)/linux/Vsoc_top
+# Variants: make linux-sim LSIM_TAG=-lat12 LSIM_G=-GMEM_LAT=12   (builds build/linux-lat12/Vsoc_top)
+LSIM_TAG ?=
+LSIM_G   ?=
+LSIM := $(BUILD)/linux$(LSIM_TAG)/Vsoc_top
 $(LSIM): $(RTL) sim/tb.cpp
-	$(call verilate,soc_top,-GCORE=1 -GMEM_BYTES=33554432 -GRESET_PC=32\'h01F00000,sim/tb.cpp)
+	$(call verilate,soc_top,-GCORE=1 -GMEM_BYTES=33554432 -GRESET_PC=32\'h01F00000 $(LSIM_G),sim/tb.cpp)
 LLS := $(BUILD)/linuxls/Vlockstep_top
 $(LLS): $(RTL) rtl/lockstep_top.sv sim/tb_lockstep.cpp
 	$(call verilate,lockstep_top,-GMEM_BYTES=33554432 -GRESET_PC=32\'h01F00000,rtl/lockstep_top.sv sim/tb_lockstep.cpp)

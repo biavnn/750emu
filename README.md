@@ -81,7 +81,7 @@ Pipeline CPI with the caches in front of a memory that answers in one cycle:
 | arith | 1.14 |
 | isa | 1.21 |
 | sort | 0.85 |
-| Linux boot (7.0) | 1.11 |
+| Linux boot (7.0) | 1.09 |
 
 History of the Linux 7.0 boot figure: 2.16 after the timing work described
 under "Synthesis results" (multiplier two extra cycles, FP operations four
@@ -90,14 +90,15 @@ an EE-only `mtmsr`, 1.74 with branch prediction, 1.43 with the 64 KiB 4-way
 instruction cache, 1.36 with the history-indexed predictor, larger target
 buffer and return stack, 1.35 with next-line prefetch, 1.22 executing a simple
 instruction alongside the one before it, 1.15 with the swapped order as
-well (a simple instruction alongside the one after it), and 1.11 with load
-values read early from the data cache (below). The three small tests were rebuilt with GCC 15 along the
+well (a simple instruction alongside the one after it), 1.11 with load
+values read early from the data cache (below), and 1.09 with the data cache
+doubled to 64 KiB. The three small tests were rebuilt with GCC 15 along the
 way, so their figures are not comparable with older ones (1.38, 1.69, 1.42
 before any of this, with GCC 13 binaries).
 
 `+pipestats` on either simulator prints where the cycles went, each cycle
-charged to one cause. On the Linux boot: 69% complete one or two
-instructions (24% of instructions share a cycle), 5% are load-use
+charged to one cause. On the Linux boot: 70% complete one or two
+instructions (24% of instructions share a cycle), 4% are load-use
 stalls (which also counts waiting for a data cache miss), 8% extra steps of multi-step instructions, 4% wait on
 instruction cache misses, 4% follow a fetch redirect from ID, 4%
 refill after a context-synchronising instruction (nearly all in the idle
@@ -373,9 +374,9 @@ test passes when both produce identical output and exit codes.
 `tools/vivado.sh` runs Vivado synthesis, place and route on `rtl/g3core_top.sv`
 (pipeline + both caches, out of context) and `tools/synth.sh` a quicker
 Yosys-only resource estimate. On an Artix-7 100T (xc7a100tcsg324-1, Vivado
-2026.2): about 30,100 LUTs (48%), 8,000 flip-flops, 39 block RAM tiles, 7
-DSPs, and 52.6 MHz routed (asked for 18.5 ns; two builds of the early-load
-logic gave 51.4 and 52.6 MHz, and the build before it 51.7).
+2026.2): about 27,100 LUTs (43%), 6,900 flip-flops, 57 block RAM tiles, 7
+DSPs, and about 51 MHz routed (asked for 18.5 ns; the last six builds, of
+slightly different logic, ranged from 50.6 to 52.6 MHz).
 Results move from run to run and between placer strategies
 (`PLACE_DIRECTIVE=`): two builds of nearly identical logic during this work
 came out at 50.1 and 47.3 MHz, so treat a margin this small as none.
@@ -386,7 +387,9 @@ history predictor, block-RAM target buffer and next-line prefetch took it to
 40,700 LUTs and 50.6 MHz; moving the instruction cache's valid bits into its
 tag RAM and sending the fetch request without waiting for EX's redirect to
 28,500 LUTs and 51.7 MHz; early load values to 30,100 LUTs, 8.5 more block
-RAM tiles (the second copy of the data cache) and 52.6 MHz. Three things made the second lane fit in the cycle:
+RAM tiles (the second copy of the data cache) and 52.6 MHz; a 64 KiB data
+cache with its valid bits in the tag RAM too to 27,100 LUTs, 57 block RAM
+tiles and about 51 MHz. Three things made the second lane fit in the cycle:
 - a branch never uses the compare result of the instruction beside it in the
   same cycle (that version routed at 37.5 MHz); it is checked a cycle later;
 - each instruction's pairing class and branch counter are worked out as it
@@ -396,8 +399,23 @@ RAM tiles (the second copy of the data cache) and 52.6 MHz. Three things made th
 The instruction cache's valid bits used to be 2,048 flip-flops with wide read
 and write decoding, and the cache 11,500 LUTs. They are now a valid bit and a
 flush generation number stored beside each tag (a flush is one increment; when
-the number wraps, every 256 flushes, and after reset, the tags are swept, 512
-cycles), and the cache is about 630 LUTs.
+the number wraps, every 256 flushes, and after reset, the tags are swept, one
+set per cycle), and the cache is about 600 LUTs. The data cache works the same
+way (with flip-flops it was 13,700 LUTs at 64 KiB, now 400); a store across a
+word boundary, which makes the lines it touches not valid, takes one more
+cycle in the cache to do so.
+
+**Slow memory.** The simulated memory answers in the next cycle. `MEM_LAT=n`
+(`make linux-sim LSIM_TAG=-lat12 LSIM_G=-GMEM_LAT=12`) makes a read take n
+cycles unless it continues a line fill, and leaves writes alone: a controller
+that reads a line at a time and queues writes. With n = 12 the Linux boot
+goes from 1.09 to 1.21 cycles per instruction, and waiting for instruction
+cache misses from 5% to 11% of cycles (about 36 cycles a miss). Measured that
+way: a 32 KiB data cache with 2 or 4 ways has a third fewer misses than a
+direct-mapped one but loses the early load read, and is slower overall than
+64 KiB direct-mapped, which has the same misses; next-line instruction
+prefetch, a small gain with fast memory, is a small loss (1.210 with, 1.203
+without), because a miss often has to wait for a prefetch already under way.
 
 The worst path used to run from EX's branch check through "fetch is
 redirected" into the instruction cache's request. The request now goes out
@@ -442,7 +460,11 @@ mispredicted branch) and giving data translation its own stage.
 1. Rest of phase 4: data translation out of the EX cycle, a real-time time base,
    separate GPR and FPR register files, a wider data cache, per-line `icbi`,
    2-way TLBs; then synthesis and FPGA bring-up on an Artix-7 board with DDR3.
-2. Performance (see `+pipestats`): 8% of cycles on the Linux boot are the
+2. Performance with real memory: a prefetch policy that only follows a run
+   it has seen (or can be overtaken by a miss), and line fills as one burst.
+   A store buffer has nothing to recover while the memory controller queues
+   writes.
+   Performance otherwise (see `+pipestats`): 8% of cycles on the Linux boot are the
    extra steps of `stmw` (667k) and `dcbz` (836k). Each is one store per
    cycle, the same as separate store instructions, so nothing is wasted
    there; doing better needs two stores per cycle (a 64-bit data path), which

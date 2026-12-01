@@ -87,15 +87,16 @@ module cache #(
     localparam int TAGW = 32 - 5 - IW;
     localparam int WW   = (WAYS > 1) ? $clog2(WAYS) : 1;
 
-    // Valid bits. A read-only cache (PREFETCH) keeps them in the tag RAM, as a
-    // valid bit and the number of the flush generation the line was written
-    // in: a line is valid if its number is the current one, so a flush is one
-    // increment. When the number wraps, and after reset, every entry is
-    // rewritten as not valid (`sw_*`, one set per cycle) before the cache
-    // accepts anything. A cache that takes writes keeps flip-flops, because
-    // an access across a word boundary invalidates two sets at once.
-    localparam bit VRAM = PREFETCH;
-    logic [SETS-1:0] valid [WAYS];
+    // Valid bits are kept in the tag RAM, as a valid bit and the number of
+    // the flush generation the line was written in: a line is valid if its
+    // number is the current one, so a flush is one increment. When the number
+    // wraps, and after reset, every entry is rewritten as not valid (`sw_*`,
+    // one set per cycle) before the cache accepts anything. They are read
+    // with the tags, when a request is accepted, so nothing may change a
+    // set's valid bits while a request that has read them is being served:
+    // a write that invalidates (one across a word boundary) holds off the
+    // next request until its tag writes are done (INV2).
+    localparam bit VRAM = 1'b1;
     logic [GENW-1:0] cur_gen;
     logic            sw_pend;                 // sweep in progress: nothing is valid
     logic [IW-1:0]   sw_idx;
@@ -105,7 +106,7 @@ module cache #(
     (* ram_style = "distributed" *) logic [WW-1:0] vict [SETS];
     initial for (int i = 0; i < SETS; i++) vict[i] = '0;
 
-    typedef enum logic [3:0] { IDLE, LOOKUP, FILL_REQ, FILL_RSP, REREAD, FWD_REQ, FWD_RSP, NLCHK, WAITBG } state_t;
+    typedef enum logic [3:0] { IDLE, LOOKUP, FILL_REQ, FILL_RSP, REREAD, FWD_REQ, FWD_RSP, NLCHK, WAITBG, INV2 } state_t;
     state_t state;
 
     // the request being served
@@ -141,17 +142,14 @@ module cache #(
     wire [2:0]      q_nb   = (q_size == 2'd2) ? 3'd4 : (q_size == 2'd1) ? 3'd2 : 3'd1;
     wire            q_split = ({1'b0, q_addr[1:0]} + q_nb) > 3'd4;       // crosses a word boundary
     wire            q_cacheable = (q_addr[31:28] != 4'hF) && !q_split;
-    // Flip-flop valid bits are read here, for the request being served, rather
-    // than alongside the tag when the request is accepted: that keeps their
-    // wide read multiplexer off the end of the core's request path. Valid bits
-    // in the tag RAM are as they were when the tags were read; the only way a
+    // The valid bits are as they were when the tags were read. The only way a
     // line stops being valid after that without a flush is a background fetch
     // starting to replace it, and the data read with the tags is still that
     // line's data.
     logic            vq [WAYS], vn [WAYS];    // valid: way w of the set of q_idx, of nl_idx
     always_comb for (int w = 0; w < WAYS; w++) begin
-        vq[w] = VRAM ? (rd_v[w] && rd_gen[w] == cur_gen && !sw_pend) : valid[w][q_idx];
-        vn[w] = VRAM ? vq[w] : valid[w][nl_idx];     // (rd_* hold the set of nl_idx when vn is used)
+        vq[w] = rd_v[w] && rd_gen[w] == cur_gen && !sw_pend;
+        vn[w] = vq[w];                               // (rd_* hold the set of nl_idx when vn is used)
     end
     logic            hit;
     logic [WW-1:0]   hit_way, inv_way, victim;
@@ -200,7 +198,11 @@ module cache #(
     wire fill_next = (state == FILL_RSP) && m_rvalid && (cnt != 3'd7);   // next word, back to back
     wire filling   = (state == FILL_REQ) || fill_next;
 
-    assign c_gnt    = (((state == IDLE) || (state == NLCHK)) && !(VRAM && sw_pend)) || (hit_rd && !pf_first) || wr_done;
+    // a write that is not done through the array (it crosses a word boundary)
+    // makes the lines it touches not valid: the set of its first byte now,
+    // the set of its last byte in the next cycle (INV2)
+    wire   wr_inv   = (state == LOOKUP) && q_we && !q_cacheable && (q_addr[31:28] != 4'hF);
+    assign c_gnt    = (((state == IDLE) || (state == NLCHK)) && !(VRAM && sw_pend)) || (hit_rd && !pf_first) || (wr_done && !wr_inv);
     wire   take     = c_req && c_gnt;
     assign c_rvalid = hit_rd || wr_done || (state == FWD_RSP && m_rvalid);
     assign c_rdata  = hit_rd ? ((rd_word & q_mask) >> q_sh) : m_rdata;
@@ -246,13 +248,14 @@ module cache #(
     // and every set in turn during a sweep, in cycles the port is free.
     wire              tw_v    = tag_we && !flush && (bg_last ? !bg_cancel : !fill_cancel);
     wire              inv_we  = VRAM && !rst && bg_act && (bg_ph == BG_INV);
-    wire              sw_we   = VRAM && !rst && sw_pend && !tag_we && !inv_we;
-    wire [IW-1:0]     ta_idx  = sw_we ? sw_idx : inv_we ? bg_idx : tw_idx;
+    wire              x_inv   = !rst && (wr_inv || (state == INV2));              // all ways
+    wire              sw_we   = VRAM && !rst && sw_pend && !tag_we && !inv_we && !x_inv;
+    wire [IW-1:0]     ta_idx  = sw_we ? sw_idx : inv_we ? bg_idx : (state == INV2) ? q_idx2 : tw_idx;
 
     for (genvar g = 0; g < WAYS; g++) begin : g_way
         logic [TAGW+GENW:0] tags [SETS];
         initial for (int i = 0; i < SETS; i++) tags[i] = '0;
-        wire t_we = (tag_we && tw_way == WW'(g)) || (inv_we && bg_way == WW'(g)) || sw_we;
+        wire t_we = (tag_we && tw_way == WW'(g)) || (inv_we && bg_way == WW'(g)) || sw_we || x_inv;
         always_ff @(posedge clk) if (t_we) tags[ta_idx] <= {tw_v, cur_gen, tw_tag};
         always_ff @(posedge clk) if (rd_en) {rd_v[g], rd_gen[g], rd_tag[g]} <= tags[rd_idx];
         if (PAIR) begin : g_pair
@@ -277,26 +280,31 @@ module cache #(
     end
 
     if (PEEK) begin : g_peek
-        logic [TAGW-1:0] ptags [SETS];
+        logic [TAGW+GENW:0] ptags [SETS];
         logic [31:0]     pdata [SETS * 8];
         logic [TAGW-1:0] pk_tag;
+        logic [GENW-1:0] pk_gen;
         logic [IW-1:0]   pk_idx;
-        logic            pk_busy;
-        always_ff @(posedge clk) if (tag_we) ptags[tw_idx] <= tw_tag;
+        logic            pk_busy, pk_v, pk_wr;
+        logic [IW-1:0]   pk_q1, pk_q2;
+        initial for (int i = 0; i < SETS; i++) ptags[i] = '0;
+        always_ff @(posedge clk) if (g_way[0].t_we) ptags[ta_idx] <= {tw_v, cur_gen, tw_tag};
         always_ff @(posedge clk) if (dw_en) pdata[dw_addr] <= dw_data;
         always_ff @(posedge clk) begin
-            pk_tag  <= ptags[pk_addr[5 +: IW]];
+            {pk_v, pk_gen, pk_tag} <= ptags[pk_addr[5 +: IW]];
             pk_word <= pdata[pk_addr[2 +: IW + 3]];
             pk_idx  <= pk_addr[5 +: IW];
-            // not while the set read is being replaced (its old tag stays
+            // Not while the set read is being replaced (its old tag stays
             // valid until the last word arrives) or a write to it is in the
             // cache. Everything the cache writes is in the set of the request
             // it is serving (or the next, for a write across a line boundary).
-            pk_busy <= rst || flush ||
-                       (((state == LOOKUP && q_we) || (state == FILL_REQ) || (state == FILL_RSP) || (state == REREAD)) &&
-                        (q_idx == pk_addr[5 +: IW] || q_idx2 == pk_addr[5 +: IW]));
+            // What the cache was doing is registered here and compared with
+            // the set read a cycle later, to keep pk_addr's path short.
+            pk_wr   <= (state == LOOKUP && q_we) || (state == INV2) || (state == FILL_REQ) || (state == FILL_RSP) || (state == REREAD);
+            pk_q1   <= q_idx; pk_q2 <= q_idx2;
+            pk_busy <= rst || flush;
         end
-        assign pk_ok   = !pk_busy && valid[0][pk_idx];
+        assign pk_ok   = !pk_busy && !(pk_wr && (pk_q1 == pk_idx || pk_q2 == pk_idx)) && pk_v && (pk_gen == cur_gen) && !sw_pend;
         assign pk_line = {pk_tag, pk_idx};
     end else begin : g_nopeek
         assign pk_ok = 1'b0; assign pk_line = '0; assign pk_word = '0;
@@ -319,12 +327,10 @@ module cache #(
             state <= IDLE; fill_cancel <= 1'b0; cnt <= 3'd0; fill_way <= '0;
             bg_act <= 1'b0; bg_cancel <= 1'b0; bg_ph <= BG_INV; bg_cnt <= 3'd0; bg_way <= '0; bg_line <= '0;
             pf_valid <= 1'b0; pf_line <= '0; q_is_pf <= 1'b0; n_pf <= 0;
-            for (int w = 0; w < WAYS; w++) valid[w] <= '0;
             cur_gen <= '0; sw_pend <= VRAM; sw_idx <= '0;
             n_hit <= 0; n_miss <= 0;
         end else begin
             if (flush) begin
-                if (!VRAM) for (int w = 0; w < WAYS; w++) valid[w] <= '0;
                 fill_cancel <= 1'b1;
             end
             if (VRAM) begin
@@ -364,11 +370,9 @@ module cache #(
                 LOOKUP: begin
                     if (q_we) begin
                         // (repeated harmlessly each cycle while waiting for memory to accept the write)
-                        if (!q_cacheable) begin
-                            if (q_addr[31:28] != 4'hF)
-                                for (int w = 0; w < WAYS; w++) begin valid[w][q_idx] <= 1'b0; valid[w][q_idx2] <= 1'b0; end
-                        end   // a write hit updates the array through dw_* above
-                        if (m_gnt) state <= IDLE;           // unless another request is taken below
+                        // (a write hit updates the array through dw_* above; one that is not
+                        // cacheable makes its lines not valid through x_inv)
+                        if (m_gnt) state <= wr_inv ? INV2 : IDLE;   // (IDLE: unless another request is taken below)
                     end else if (q_cacheable && hit) begin
                         n_hit <= n_hit + 64'd1;
                         state <= IDLE;                      // unless another request is taken below
@@ -383,13 +387,13 @@ module cache #(
                         state <= FILL_REQ;
                     end
                 end
+                INV2:  state <= IDLE;
                 NLCHK: state <= IDLE;                       // unless another request is taken below
                 WAITBG: if (!bg_act && !(VRAM && sw_pend)) state <= REREAD;
                 FILL_REQ: if (m_gnt) state <= FILL_RSP;
                 FILL_RSP: if (m_rvalid) begin
                     cnt <= cnt + 3'd1;              // the word is written through dw_* above
                     if (cnt == 3'd7) begin                      // (the tag is written through tag_we above)
-                        if (!VRAM && !fill_cancel && !flush) valid[fill_way][q_idx] <= 1'b1;
                         state <= REREAD;
                     end else if (!m_gnt) state <= FILL_REQ;  // next request already accepted otherwise
                 end
