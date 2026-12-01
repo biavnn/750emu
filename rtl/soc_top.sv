@@ -86,6 +86,9 @@ module soc_top #(
         logic [31:0] ibus_addr, ibus_rdata, dbus_addr, dbus_wdata, dbus_rdata;
         logic [1:0]  dbus_size;
         logic        cibus_req, cibus_gnt, cibus_rvalid, cdbus_req, cdbus_gnt, cdbus_we, cdbus_rvalid;
+        logic        pk_ok;
+        logic [26:0] pk_line;
+        logic [31:0] pk_addr, pk_word;
         logic [31:0] cibus_addr, cibus_rdata, cdbus_addr, cdbus_wdata, cdbus_rdata;
         logic        cibus_rvalid2, d_rv2_unused;
         logic [31:0] cibus_rdata2, d_rd2_unused;
@@ -102,15 +105,17 @@ module soc_top #(
                 .c_wdata(32'd0), .c_rvalid(cibus_rvalid), .c_rdata(cibus_rdata),
                 .c_rvalid2(cibus_rvalid2), .c_rdata2(cibus_rdata2),
                 .m_req(ibus_req), .m_gnt(ibus_gnt), .m_addr(ibus_addr), .m_size(i_size_unused),
-                .m_we(i_we_unused), .m_wdata(i_wdata_unused), .m_rvalid(ibus_rvalid), .m_rdata(ibus_rdata)
+                .m_we(i_we_unused), .m_wdata(i_wdata_unused), .m_rvalid(ibus_rvalid), .m_rdata(ibus_rdata),
+.pk_addr(32'd0), .pk_ok(), .pk_line(), .pk_word()
             );
-            cache #(.SETS(DCACHE_SETS), .WAYS(DCACHE_WAYS)) u_dcache (
+            cache #(.SETS(DCACHE_SETS), .WAYS(DCACHE_WAYS), .PEEK(DCACHE_WAYS == 1)) u_dcache (
                 .clk, .rst, .flush(1'b0),
                 .c_req(cdbus_req), .c_gnt(cdbus_gnt), .c_addr(cdbus_addr), .c_size(cdbus_size), .c_we(cdbus_we),
                 .c_wdata(cdbus_wdata), .c_rvalid(cdbus_rvalid), .c_rdata(cdbus_rdata),
                 .c_rvalid2(d_rv2_unused), .c_rdata2(d_rd2_unused),
                 .m_req(dbus_req), .m_gnt(dbus_gnt), .m_addr(dbus_addr), .m_size(dbus_size),
-                .m_we(dbus_we), .m_wdata(dbus_wdata), .m_rvalid(dbus_rvalid), .m_rdata(dbus_rdata)
+                .m_we(dbus_we), .m_wdata(dbus_wdata), .m_rvalid(dbus_rvalid), .m_rdata(dbus_rdata),
+                .pk_addr, .pk_ok, .pk_line, .pk_word
             );
         end else begin : g_nocaches
             assign ibus_req = cibus_req; assign cibus_gnt = ibus_gnt; assign ibus_addr = cibus_addr;
@@ -119,6 +124,7 @@ module soc_top #(
             assign dbus_req = cdbus_req; assign cdbus_gnt = dbus_gnt; assign dbus_addr = cdbus_addr;
             assign dbus_size = cdbus_size; assign dbus_we = cdbus_we; assign dbus_wdata = cdbus_wdata;
             assign cdbus_rvalid = dbus_rvalid; assign cdbus_rdata = dbus_rdata;
+            assign pk_ok = 1'b0; assign pk_line = '0; assign pk_word = '0;
         end
         logic        i_pend, d_pend;
         logic [1:0]  i_wait, d_wait;
@@ -166,6 +172,7 @@ module soc_top #(
             .ibus_rvalid2(cibus_rvalid2), .ibus_rdata2(cibus_rdata2),
             .dbus_req(cdbus_req), .dbus_gnt(cdbus_gnt), .dbus_addr(cdbus_addr), .dbus_size(cdbus_size),
             .dbus_we(cdbus_we), .dbus_wdata(cdbus_wdata), .dbus_rvalid(cdbus_rvalid), .dbus_rdata(cdbus_rdata),
+            .pk_addr, .pk_ok, .pk_line, .pk_word,
             .instret, .cycles,
             .tr_valid, .tr_pc, .tr_insn, .tr_rf_we, .tr_rf_idx, .tr_rf_val,
             .tr_up_we, .tr_up_idx, .tr_up_val, .tr_cr, .tr_xer, .tr_lr, .tr_ctr, .tr_msr, .tr_exc,

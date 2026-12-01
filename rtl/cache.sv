@@ -47,7 +47,8 @@ module cache #(
     parameter bit PREFETCH = 0,
     parameter bit PAIR = 0,
     parameter bit PAIR_JITTER = 0,           // simulation: withhold the second word at random
-    parameter int GENW = 8                   // PREFETCH: width of the flush generation number
+    parameter int GENW = 8,                  // PREFETCH: width of the flush generation number
+    parameter bit PEEK = 0                   // second, read-only look into the arrays (WAYS = 1 only): see pk_*
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -69,7 +70,18 @@ module cache #(
     output logic        m_we,
     output logic [31:0] m_wdata,
     input  logic        m_rvalid,
-    input  logic [31:0] m_rdata
+    input  logic [31:0] m_rdata,
+    // Peek (PEEK = 1): every cycle the word at pk_addr is read from a second
+    // copy of the arrays, whatever else the cache is doing, and nothing
+    // changes because of it. A cycle later: pk_word is that word, pk_line the
+    // line address (addr[31:5]) the set holds, and pk_ok says the line is
+    // valid and its set was not being written or filled in the cycle of the
+    // read. The reader must compare pk_line with the address it meant
+    // (the set is chosen by pk_addr, which need not be a physical address).
+    input  logic [31:0] pk_addr,
+    output logic        pk_ok,
+    output logic [26:0] pk_line,
+    output logic [31:0] pk_word
 );
     localparam int IW   = $clog2(SETS);
     localparam int TAGW = 32 - 5 - IW;
@@ -264,6 +276,32 @@ module cache #(
         end
     end
 
+    if (PEEK) begin : g_peek
+        logic [TAGW-1:0] ptags [SETS];
+        logic [31:0]     pdata [SETS * 8];
+        logic [TAGW-1:0] pk_tag;
+        logic [IW-1:0]   pk_idx;
+        logic            pk_busy;
+        always_ff @(posedge clk) if (tag_we) ptags[tw_idx] <= tw_tag;
+        always_ff @(posedge clk) if (dw_en) pdata[dw_addr] <= dw_data;
+        always_ff @(posedge clk) begin
+            pk_tag  <= ptags[pk_addr[5 +: IW]];
+            pk_word <= pdata[pk_addr[2 +: IW + 3]];
+            pk_idx  <= pk_addr[5 +: IW];
+            // not while the set read is being replaced (its old tag stays
+            // valid until the last word arrives) or a write to it is in the
+            // cache. Everything the cache writes is in the set of the request
+            // it is serving (or the next, for a write across a line boundary).
+            pk_busy <= rst || flush ||
+                       (((state == LOOKUP && q_we) || (state == FILL_REQ) || (state == FILL_RSP) || (state == REREAD)) &&
+                        (q_idx == pk_addr[5 +: IW] || q_idx2 == pk_addr[5 +: IW]));
+        end
+        assign pk_ok   = !pk_busy && valid[0][pk_idx];
+        assign pk_line = {pk_tag, pk_idx};
+    end else begin : g_nopeek
+        assign pk_ok = 1'b0; assign pk_line = '0; assign pk_word = '0;
+    end
+
     // replacement pointer: move it off the way just used
     wire              use_hit = (state == LOOKUP) && q_cacheable && hit;
     wire              vict_we = !rst && (tag_we || use_hit);
@@ -384,5 +422,6 @@ module cache #(
 `ifdef VERILATOR
     always_ff @(posedge clk)
         if (!rst && PREFETCH && c_req && c_we) $fatal(1, "cache: writes are not supported with PREFETCH");
+    initial if (PEEK && (WAYS != 1 || PREFETCH)) $fatal(1, "cache: PEEK needs WAYS = 1 and no PREFETCH");
 `endif
 endmodule

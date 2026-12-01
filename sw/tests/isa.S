@@ -286,6 +286,99 @@ isa_misc:
     add     r5, r5, r6
     SAVE    r5
 
+    # --- a load's value used by the very next instruction, every size and
+    # form, with a base register that has been unchanged for a while (the
+    # value can then come early from the data cache) and with one written
+    # just before. Stores to the same word one and two instructions ahead of
+    # the load. ---
+    addi    r4, r1, -96
+    lis     r9, 0x8091
+    ori     r9, r9, 0xF2E3
+    stw     r9, 0(r4)
+    lis     r9, 0x7F6E
+    ori     r9, r9, 0x5D4C
+    stw     r9, 4(r4)
+    li      r10, 4
+    nop
+    nop
+    nop
+    lha     r5, 0(r4)            # 0xFFFF8091
+    add     r6, r5, r5
+    SAVE    r6
+    lha     r5, 2(r4)            # 0xFFFFF2E3
+    srawi   r6, r5, 3
+    SAVE    r6
+    lhz     r5, 2(r4)
+    addi    r6, r5, 1
+    SAVE    r6
+    lbz     r5, 1(r4)
+    addi    r6, r5, 1
+    SAVE    r6
+    lbz     r5, 3(r4)
+    extsb   r6, r5
+    SAVE    r6
+    lwzx    r5, r4, r10
+    addi    r6, r5, 1
+    SAVE    r6
+    lhax    r5, r4, r10
+    neg     r6, r5
+    SAVE    r6
+    lhbrx   r5, r4, r10
+    addi    r6, r5, 1
+    SAVE    r6
+    lwbrx   r5, 0, r4
+    addi    r6, r5, 1
+    SAVE    r6
+    lwz     r5, 2(r4)            # across a word boundary
+    addi    r6, r5, 1
+    SAVE    r6
+    mr      r7, r4
+    lha     r5, 0(r7)            # base written by the instruction ahead
+    addi    r6, r5, 1
+    SAVE    r6
+    addi    r7, r4, 4
+    nop
+    lhz     r5, 2(r7)            # base written two ahead
+    addi    r6, r5, 1
+    SAVE    r6
+    li      r9, 0x1234
+    stw     r9, 0(r4)
+    lwz     r5, 0(r4)            # store just ahead
+    addi    r6, r5, 1
+    SAVE    r6
+    li      r9, 0x2345
+    stw     r9, 0(r4)
+    nop
+    lwz     r5, 0(r4)            # store two ahead
+    addi    r6, r5, 1
+    SAVE    r6
+    li      r9, 0x3456
+    sth     r9, 6(r4)
+    lwz     r5, 4(r4)            # part of the word stored just ahead
+    addi    r6, r5, 1
+    SAVE    r6
+    li      r9, 0x77
+    stb     r9, 5(r4)
+    nop
+    lwz     r5, 4(r4)
+    addi    r6, r5, 1
+    SAVE    r6
+    lis     r9, 0x1357
+    ori     r9, r9, 0x2468
+    stw     r9, 2(r4)            # unaligned store just ahead, running into the word loaded
+    lwz     r5, 4(r4)
+    addi    r6, r5, 1
+    SAVE    r6
+    stw     r9, 3(r4)
+    nop
+    lhz     r5, 4(r4)            # the same, two ahead
+    addi    r6, r5, 1
+    SAVE    r6
+    lwzu    r5, 4(r7)            # update form, then the new base at once
+    lwz     r6, -4(r7)
+    add     r6, r6, r5
+    SAVE    r6
+
     # --- two neighbours writing the same register without the second
     # reading it: the second one's value must be the one that stays. Each
     # case at both alignments within a fetch pair; the instruction in front

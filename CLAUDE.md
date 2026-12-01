@@ -101,6 +101,16 @@ build/linux/Vsoc_top +bin=../linux-build/out/linux-sim.bin +max_cycles=200000000
   the request's acceptance, not live. A cache that takes writes still uses
   flip-flops. `make cachetest` uses GENW=3 so wraps are frequent, and its
   memory changes at every flush so a line that survives one shows.
+- Early load values: `pk_addr` (ID) reads a second copy of the data cache
+  (`cache.sv`, PEEK=1, direct-mapped only) every cycle; in EX, `fast_ok`
+  says the word read last cycle is the load's value, and it then travels as
+  `m.rf_val` with `m.fast` set so it can be forwarded from MEM. The load
+  still makes its bus request and WB takes the bus's value; Verilator stops
+  with "early load value ... differs" if they disagree. `fast_ok` must stay
+  out of `ex_go` and anything else that decides whether EX completes. If
+  you add a way for memory or the data cache to change (a new store path, a
+  cache flush, a second way), `pk_busy` in the cache and `f_store` in the
+  pipeline are what keep the early read from being stale.
 - The fetch request (`ibus_req`) does not depend on `redirect`. A request
   sent in a cycle EX redirects fetch is tracked in F2 as a killed fetch; F1
   may send again in the cycle a killed fetch's response arrives (`f2_dead`).
@@ -165,8 +175,8 @@ trapping FP exceptions, an interactive Linux console, the Mac OS 9 platform.
 Synthesis: `tools/vivado.sh` (Vivado 2026.2 in /opt/Xilinx, out-of-context
 place and route, about 30 min; `PART=`, `PERIOD_NS=`, `OUT=` override) and
 `tools/synth.sh` (Yosys, logic only). Results and what limits timing are in
-the README under "Synthesis results": 51.7 MHz on xc7a100tcsg324-1
-(PERIOD_NS=18.5; 49.9 MHz when asked for 20 ns), and results vary by more than that between runs, so re-run
+the README under "Synthesis results": 52.6 MHz on xc7a100tcsg324-1
+(PERIOD_NS=18.5), and results vary by more than that between runs, so re-run
 it after any change to ID, EX, the MMU, the caches or the FPU. Anything that
 depends on whether EX completes this cycle (`ex_go`, `adv`, `redirect`) must
 reach registers through as little logic as possible: see how the fetch queue
