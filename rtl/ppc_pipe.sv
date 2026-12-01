@@ -63,7 +63,7 @@ module ppc_pipe #(
     input  logic        dbus_rvalid,
     input  logic [31:0] dbus_rdata,
     // early look into the data cache (see cache.sv, pk_*); tie pk_ok low if there is none
-    output logic [31:0] pk_addr,
+    output logic [31:0] pk_addr,        //   where to read (a guess at the physical address)
     input  logic        pk_ok,
     input  logic [26:0] pk_line,
     input  logic [31:0] pk_word,
@@ -624,6 +624,7 @@ module ppc_pipe #(
         .clk, .rst, .msr,
         .i_ea(pc_f), .i_pa, .i_ok, .i_miss, .i_flt, .i_fbits,
         .d_ea(ea), .d_store(st), .d_pa, .d_ok, .d_miss, .d_flt, .d_fbits,
+        .g_ea(pk_va), .g_rpn,
         .wk_start, .wk_instr(e_iwalk), .wk_store(st), .wk_ea(e_iwalk ? e_pc : ea),
         .wk_busy, .wk_done, .wk_nf, .wk_req, .wk_we, .wk_addr, .wk_wdata,
         .wk_gnt(dbus_gnt), .wk_rvalid(dbus_rvalid), .wk_rdata(dbus_rdata),
@@ -666,13 +667,23 @@ module ppc_pipe #(
     // (results sitting in MEM are forwarded into this address; what EX is
     // computing this cycle is not, so a load whose base comes from the
     // instruction just ahead of it gets no early value)
+    // The cache is indexed by physical address. Under a BAT or with
+    // translation off, the address bits that pick the set are the same before
+    // and after translation; for a page-mapped address they come from the
+    // data TLB entry the address selects. Which case applies is guessed from
+    // the mode (user: pages; supervisor: BAT), since working it out takes too
+    // long here. A wrong guess reads the wrong set and fails the check below.
+    logic [31:0] pk_va;                                           // the load's effective address, if nothing changes
+    logic [19:0] g_rpn;
+    wire         g_page = msr[4] && msr[14];
     function automatic logic [31:0] pk_fwd(input logic [6:0] idx, input logic [31:0] v);
         if      (m2.valid && m2.rf_we && {2'b0, m2.rf_idx} == idx)             pk_fwd = m2.rf_val;
         else if (m.valid && m.rf_we && (!m.ld || m.fast) && m.rf_idx == idx)   pk_fwd = m.rf_val;
         else if (m.valid && m.up_we && {2'b0, m.up_idx} == idx)                pk_fwd = m.up_val;
         else                                                                   pk_fwd = v;
     endfunction
-    assign pk_addr = ((d_insn[20:16] == 5'd0) ? 32'd0 : pk_fwd(rd_ra, rd_a)) + ((d_opcd == 6'd31) ? pk_fwd(rd_rb, rd_b) : d_simm);
+    assign pk_va   = ((d_insn[20:16] == 5'd0) ? 32'd0 : pk_fwd(rd_ra, rd_a)) + ((d_opcd == 6'd31) ? pk_fwd(rd_rb, rd_b) : d_simm);
+    assign pk_addr = {g_page ? g_rpn : pk_va[31:12], pk_va[11:0]};
     wire [2:0]  f_nb    = (msize == 2'd2) ? 3'd4 : (msize == 2'd1) ? 3'd2 : 3'd1;
     wire        f_split = ({1'b0, ea[1:0]} + f_nb) > 3'd4;
     wire [2:0]  f_lane  = 3'd4 - {1'b0, ea[1:0]} - f_nb;
@@ -680,7 +691,7 @@ module ppc_pipe #(
     wire [31:0] f_mask  = (msize == 2'd2) ? 32'hFFFF_FFFF : (msize == 2'd1) ? 32'h0000_FFFF : 32'h0000_00FF;
     wire [31:0] f_data  = (pk_word >> f_sh) & f_mask;
     wire        f_store = m.valid && m.st &&
-                          ((m.ea[31:5] == pk_ea[31:5]) || (m.ea[4:2] == 3'd7 && m.ea[1:0] != 2'd0));   // (or it may run into the next line)
+                          ((m.pa[31:5] == d_pa[31:5]) || (m.ea[4:2] == 3'd7 && m.ea[1:0] != 2'd0));   // (physical: two addresses can map to one line; or it may run into the next line)
     wire        fast_ok = ld && pk_ok && (pk_ea == ea) && (pk_line == d_pa[31:5]) &&
                           !f_store && !f_split && !ld_mrg && !ld_acc;
     wire [31:0] fast_val = ppc_pkg::ld_result(f_data, fsize, ld_sext, ld_brev, 1'b0, 2'd0, 1'b0, 32'd0, ld_s2d);
@@ -932,7 +943,7 @@ module ppc_pipe #(
                 if (fplo_we) fp_lo <= fplo;
             end
 
-            pk_ea <= pk_addr;
+            pk_ea <= pk_va;
 
             // ---- early register file read for the step in EX next cycle ----
             if (!e_rdy) begin                                 // read cycle of a later step
@@ -1074,6 +1085,7 @@ module ppc_pipe #(
     longint unsigned cyc [C_N];
     longint unsigned n_misp_bc, n_misp_ind, n_exc, n_sync, n_taken, n_ld, n_st, n_br, n_mul, n_div, n_fp, n_ms_insn, n_icbi;
     longint unsigned n_pair, n_demote;
+    longint unsigned ms_by [8];    // extra steps by kind of instruction
     longint unsigned n_fast, n_f_ea, n_f_eaw, n_f_cache, n_f_line, n_f_other, n_f_st;
     int bub;            // why the front end was last emptied (a C_E_* value, 0 = no reason pending)
     logic bub_used;
@@ -1109,10 +1121,22 @@ module ppc_pipe #(
             n_misp_bc <= 0; n_misp_ind <= 0; n_exc <= 0; n_sync <= 0; n_taken <= 0;
             n_ld <= 0; n_st <= 0; n_br <= 0; n_mul <= 0; n_div <= 0; n_fp <= 0; n_ms_insn <= 0; n_icbi <= 0;
             bub <= 0; bub_used <= 0; n_pair <= 0; n_demote <= 0;
+            for (int i = 0; i < 8; i++) ms_by[i] <= 0;
             n_fast <= 0; n_f_ea <= 0; n_f_eaw <= 0; n_f_st <= 0; n_f_cache <= 0; n_f_line <= 0; n_f_other <= 0;
         end else begin
             cyc[why] <= cyc[why] + 1;
             if (b_go) n_pair <= n_pair + 1;
+            if (ex_go && !retire) begin
+                if      (e_opcd == 6'd46)                          ms_by[0] <= ms_by[0] + 1;   // lmw
+                else if (e_opcd == 6'd47)                          ms_by[1] <= ms_by[1] + 1;   // stmw
+                else if (e_opcd == 6'd31 && e_xo10 == 10'd1014)    ms_by[2] <= ms_by[2] + 1;   // dcbz
+                else if (e_opcd == 6'd31 && (e_xo10 == 10'd597 || e_xo10 == 10'd533 || e_xo10 == 10'd725 || e_xo10 == 10'd661))
+                                                                   ms_by[3] <= ms_by[3] + 1;   // string ops
+                else if (e_opcd >= 6'd48 || (e_opcd == 6'd31 && e_xo10[4:0] == 5'd23 && e_xo10[9]))
+                                                                   ms_by[4] <= ms_by[4] + 1;   // FP
+                else if (ld || st)                                 ms_by[5] <= ms_by[5] + 1;   // other load/store (unaligned)
+                else                                               ms_by[6] <= ms_by[6] + 1;
+            end
             if (ex_go && ld && !dsi) begin
                 if (fast_ok)                       n_fast    <= n_fast + 1;
                 else if (pk_ea != ea) begin
@@ -1200,6 +1224,8 @@ module ppc_pipe #(
         for (int i = 0; i < C_N; i++)
             $display("pipestats: %6.2f%%  %6.3f cyc/insn  %12d  %s", 100.0 * real'(cyc[i]) / real'(tot),
                      real'(cyc[i]) / real'(cyc[C_RETIRE] + n_pair), cyc[i], names[i]);
+        $display("pipestats: extra steps: lmw %0d, stmw %0d, dcbz %0d, string %0d, FP %0d, other load/store %0d, other %0d",
+                 ms_by[0], ms_by[1], ms_by[2], ms_by[3], ms_by[4], ms_by[5], ms_by[6]);
         $display("pipestats: loads with an early value %0d; without: base register not ready in ID %0d (%0d of them not from the instruction just ahead), store to the same line just ahead %0d, not in cache or set busy %0d, set holds another page %0d, other %0d",
                  n_fast, n_f_ea, n_f_eaw, n_f_st, n_f_cache, n_f_line, n_f_other);
         $display("pipestats: events: mispredict bc=%0d other=%0d  exceptions=%0d  ctx-sync=%0d (icbi=%0d)  ID-redirects=%0d",

@@ -8,6 +8,20 @@ void poke(unsigned *a, unsigned v);
 unsigned peekb(unsigned char *a);
 void stmw_cross(unsigned *a);
 unsigned run_user(void *fn, unsigned arg);
+unsigned alias_sl(unsigned *st, unsigned *ld, unsigned v);
+
+// runs in user mode: every load feeds the next instruction
+static __attribute__((noinline)) unsigned uwork(unsigned base) {
+    unsigned *p = (unsigned *)base;
+    unsigned h = 0;
+    for (unsigned pass = 0; pass < 3; pass++)
+        for (unsigned i = 0; i < 4096; i += 3) {
+            h = h * 31 + p[i];
+            h ^= ((unsigned char *)p)[4 * i + 1] + ((short *)p)[2 * i + 1];
+            p[i] = h;
+        }
+    return h;
+}
 extern char peek_insn[], poke_insn[], peekb_insn[], stmw_insn[];
 unsigned cmp_fault(unsigned *a, unsigned x);
 unsigned cmp_fault2(unsigned *a, unsigned x);
@@ -192,6 +206,31 @@ int test_main(void) {
     tprintf("  user load pp=0: %x\n", run_user(peek, 0x40007000));
     run_user(poke, 0x40006000);
     tprintf("  after user store attempt: %x, msr=%08x\n", peek((unsigned *)0x40006000), mfmsr());
+
+    // User-mode loads through pages whose physical page number differs from
+    // the virtual one in its low bits (so the data cache set cannot be told
+    // from the effective address), each used by the next instruction; the
+    // frames are rewritten through their physical addresses in between.
+    tprintf("user loads through pages:\n");
+    {
+        static const unsigned char fr[4] = {12, 11, 14, 13};
+        for (unsigned k = 0; k < 4; k++) pte_insert(VSID4, 0x40020000 + 0x1000 * k, P(fr[k]), 2, 0);
+        for (unsigned r = 0; r < 4; r++) {
+            for (unsigned k = 0; k < 4; k++)
+                for (unsigned i = 0; i < 1024; i += 1 + r)
+                    ((unsigned *)P(fr[k]))[i] = (r << 28) ^ (k << 20) ^ (i * 0x01010101u);
+            tprintf("  round %u: %08x\n", r, run_user(uwork, 0x40020000));
+        }
+        tprintf("  physical: %08x %08x\n", ((unsigned *)P(12))[5], ((unsigned *)P(13))[1023]);
+    }
+
+    // A store through one address directly followed by a load of the same
+    // word through another address that maps to it.
+    pte_insert(VSID4, 0x40024000, P(12), 2, 0);
+    peek((unsigned *)0x40024010);
+    for (unsigned r = 0; r < 3; r++)
+        tprintf("  alias %u: %08x %08x\n", r, alias_sl((unsigned *)(P(12) + 0x10), (unsigned *)0x40024010, 0x1000 + r),
+                alias_sl((unsigned *)0x40024010, (unsigned *)(P(12) + 0x10), 0x2000 + r));
 
     mtmsr(mfmsr() & ~0x30u);
     tprintf("translation off, msr=%08x\n", mfmsr());

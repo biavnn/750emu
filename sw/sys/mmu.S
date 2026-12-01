@@ -55,6 +55,17 @@ user_sc_ret:
     .section .note.GNU-stack,"",@progbits
 
     .text
+# alias_sl(st, ld, v): store v at st, load from ld in the next instruction
+# and use the value at once. st and ld may be two addresses of one word.
+    .globl alias_sl
+alias_sl:
+    nop
+    nop
+    stw     r5, 0(r3)
+    lwz     r6, 0(r4)
+    addi    r3, r6, 1
+    blr
+
 # A compare directly followed by a load that faults. The pipeline can execute
 # the two in one cycle; the compare's result must survive the fault. Two
 # copies, at both alignments within a fetch pair. The DSI handler skips the

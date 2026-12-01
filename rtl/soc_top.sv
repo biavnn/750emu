@@ -13,9 +13,14 @@ module soc_top #(
     parameter int CORE      = 1,     // 0 = single-cycle reference, 1 = pipeline
     parameter bit QUIET     = 0,     // suppress UART output (second core in lockstep)
     parameter bit BUS_JITTER = 0,    // pipeline only: random bus wait states (stress test)
+    parameter int MEM_LAT = 0,       // pipeline only: cycles a memory read takes, to model slow (DRAM) memory.
+                                     // A read of the word after the previous one in the same 32-byte line
+                                     // (a line fill) and writes are not delayed: a controller that reads a
+                                     // line at a time and queues writes.
     parameter bit CACHES     = 1,    // pipeline only: instruction and data caches
     parameter int ICACHE_SETS = 512,  ICACHE_WAYS = 4,   // lines per way, ways (64 KiB)
-    parameter int DCACHE_SETS = 1024, DCACHE_WAYS = 1
+    parameter int DCACHE_SETS = 2048, DCACHE_WAYS = 1,     // 64 KiB, direct-mapped (the early read needs one way)
+    parameter bit ICACHE_PREFETCH = 1
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -99,7 +104,7 @@ module soc_top #(
             logic [1:0]  i_size_unused;
             logic        i_we_unused;
             logic [31:0] i_wdata_unused;
-            cache #(.SETS(ICACHE_SETS), .WAYS(ICACHE_WAYS), .PREFETCH(1), .PAIR(1), .PAIR_JITTER(BUS_JITTER)) u_icache (
+            cache #(.SETS(ICACHE_SETS), .WAYS(ICACHE_WAYS), .PREFETCH(ICACHE_PREFETCH), .PAIR(1), .PAIR_JITTER(BUS_JITTER)) u_icache (
                 .clk, .rst, .flush(icache_flush),
                 .c_req(cibus_req), .c_gnt(cibus_gnt), .c_addr(cibus_addr), .c_size(2'd2), .c_we(1'b0),
                 .c_wdata(32'd0), .c_rvalid(cibus_rvalid), .c_rdata(cibus_rdata),
@@ -127,11 +132,14 @@ module soc_top #(
             assign pk_ok = 1'b0; assign pk_line = '0; assign pk_word = '0;
         end
         logic        i_pend, d_pend;
-        logic [1:0]  i_wait, d_wait;
+        logic [5:0]  i_wait, d_wait;
+        logic [31:0] i_last, d_last;                 // address of the previous read
+        wire         i_seq = (ibus_addr[31:2] == i_last[31:2] + 30'd1) && (ibus_addr[4:2] != 3'd0);
+        wire         d_seq = (dbus_addr[31:2] == d_last[31:2] + 30'd1) && (dbus_addr[4:2] != 3'd0);
         logic [31:0] lfsr, i_data, d_data;
 
-        assign ibus_rvalid = i_pend && (i_wait == 2'd0);
-        assign dbus_rvalid = d_pend && (d_wait == 2'd0);
+        assign ibus_rvalid = i_pend && (i_wait == 6'd0);
+        assign dbus_rvalid = d_pend && (d_wait == 6'd0);
         // read data is only meaningful in the response cycle
         assign ibus_rdata = ibus_rvalid ? i_data : 32'hDEAD_BEEF;
         assign dbus_rdata = dbus_rvalid ? d_data : 32'hDEAD_BEEF;
@@ -147,20 +155,22 @@ module soc_top #(
         always_ff @(posedge clk) begin
             if (rst) begin
                 i_pend <= 0; d_pend <= 0; i_wait <= 0; d_wait <= 0; lfsr <= 32'hC0FF_EE11;
-                i_data <= 0; d_data <= 0;
+                i_data <= 0; d_data <= 0; i_last <= '1; d_last <= '1;
             end else begin
                 lfsr <= {lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1] ^ lfsr[0]};
                 if (ibus_rvalid) i_pend <= 0;
-                else if (i_pend) i_wait <= i_wait - 2'd1;
+                else if (i_pend) i_wait <= i_wait - 6'd1;
                 if (ibus_req && ibus_gnt) begin
                     i_pend <= 1; i_data <= imem_rdata;
-                    i_wait <= BUS_JITTER ? (lfsr[8] ? lfsr[14:13] : 2'd0) : 2'd0;
+                    i_wait <= BUS_JITTER ? (lfsr[8] ? {4'd0, lfsr[14:13]} : 6'd0) : i_seq ? 6'd0 : 6'(MEM_LAT);
+                    i_last <= ibus_addr;
                 end
                 if (dbus_rvalid) d_pend <= 0;
-                else if (d_pend) d_wait <= d_wait - 2'd1;
+                else if (d_pend) d_wait <= d_wait - 6'd1;
                 if (dbus_req && dbus_gnt) begin
                     d_pend <= 1; d_data <= dmem_rdata;
-                    d_wait <= BUS_JITTER ? (lfsr[9] ? lfsr[20:19] : 2'd0) : 2'd0;
+                    d_wait <= BUS_JITTER ? (lfsr[9] ? {4'd0, lfsr[20:19]} : 6'd0) : (dbus_we || d_seq) ? 6'd0 : 6'(MEM_LAT);
+                    if (!dbus_we) d_last <= dbus_addr;
                 end
             end
         end

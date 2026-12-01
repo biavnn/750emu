@@ -9,7 +9,8 @@
 module g3core_top #(
     parameter logic [31:0] RESET_PC = 32'h0000_0100,
     parameter int          ICACHE_SETS = 512,  ICACHE_WAYS = 4,   // 32-byte lines per way, ways (64 KiB)
-    parameter int          DCACHE_SETS = 1024, DCACHE_WAYS = 1
+    parameter int          DCACHE_SETS = 2048, DCACHE_WAYS = 1,     // 64 KiB, direct-mapped (the early read needs one way)
+    parameter bit ICACHE_PREFETCH = 1
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -43,7 +44,7 @@ module g3core_top #(
     logic        cibus_rvalid2, d_rv2_unused;
     logic [31:0] cibus_rdata2, d_rd2_unused;
 
-    cache #(.SETS(ICACHE_SETS), .WAYS(ICACHE_WAYS), .PREFETCH(1), .PAIR(1)) u_icache (
+    cache #(.SETS(ICACHE_SETS), .WAYS(ICACHE_WAYS), .PREFETCH(ICACHE_PREFETCH), .PAIR(1)) u_icache (
         .clk, .rst, .flush(icache_flush),
         .c_req(cibus_req), .c_gnt(cibus_gnt), .c_addr(cibus_addr), .c_size(2'd2), .c_we(1'b0),
         .c_wdata(32'd0), .c_rvalid(cibus_rvalid), .c_rdata(cibus_rdata),

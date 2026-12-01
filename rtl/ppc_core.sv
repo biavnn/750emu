@@ -102,6 +102,7 @@ module ppc_core #(
     assign wk_start = ~rst & walk & ~wk_busy;
 
     ppc_mmu u_mmu (
+        .g_ea(32'd0), .g_rpn(),
         .clk, .rst, .msr,
         .i_ea(pc), .i_pa, .i_ok, .i_miss, .i_flt, .i_fbits,
         .d_ea(ea), .d_store(st), .d_pa, .d_ok, .d_miss, .d_flt, .d_fbits,
